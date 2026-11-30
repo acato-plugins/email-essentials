@@ -4,7 +4,7 @@ Donate link: https://acato.nl
 Tags: email, smtp, dkim, smime, deliverability
 More Tags: debugging, history, html, css, outgoing
 Requires at least: 5.6
-Tested up to: 7.1.5
+Tested up to: 7.2
 Requires PHP: 7.4
 Stable tag: 6.1.1
 License: GPLv2 or later
