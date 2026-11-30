@@ -3273,13 +3273,13 @@ Item 2
 					};
 
 					var i = jQuery("#wpcf7-mail-sender,#wpcf7-mail-2-sender");
-					i.bind('keyup', function () {
+					i.on('keyup', function () {
 						var e = jQuery(this).siblings('.config-error'), v = jQuery(this).val();
 						if (e.length) {
-							e.find('.wpes-err-add').find('em.default:nth(0)').text(noreplyify(v));
-							e.find('.wpes-err-add').find('em.noreply:nth(0)').text(noreplyify(v));
-							e.find('.wpes-err-add').find('em.at-:nth(0)').text(atdottify(v));
-							e.find('.wpes-err-add').find('em:nth(1)').text(v);
+							e.find('.wpes-err-add').find('em.default').eq(0).text(noreplyify(v));
+							e.find('.wpes-err-add').find('em.noreply').eq(0).text(noreplyify(v));
+							e.find('.wpes-err-add').find('em.at-').eq(0).text(atdottify(v));
+							e.find('.wpes-err-add').find('em').eq(1).text(v);
 						}
 					}).trigger('keyup');
 

@@ -16,7 +16,7 @@ namespace Acato\Email_Essentials;
  * Version: 6.1.1
  * Requires PHP: 7.4
  * Requires at least: 5.6
- * Tested up to: 7.1.5
+ * Tested up to: 7.2
  * Text Domain: email-essentials
  * Domain Path: /languages
  * License: GPLv2 or later

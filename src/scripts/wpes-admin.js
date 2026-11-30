@@ -115,7 +115,7 @@ jQuery( document ).ready( function ($) {
       switchToView( currentView );
     } );
 
-    $( window ).bind( 'resize', function () { // we need 'function' here for 'this'.
+    $( window ).on( 'resize', function () { // we need 'function' here for 'this'.
       $( '.autofit' ).each( function () {
         $( this ).css( 'width', $( this ).parent().innerWidth() );
         $( this ).css( 'height', $( this ).parent().innerHeight() );
@@ -157,7 +157,7 @@ jQuery( document ).ready( function ($) {
         $( '.a-fail' ).removeClass( 'match' );
       }
     };
-    $( '.a-regexp' ).bind( 'blur', function () { // we need 'function' here for 'this'.
+    $( '.a-regexp' ).on( 'blur', function () { // we need 'function' here for 'this'.
       let val = (
         $( this ).val() || ''
       );
@@ -165,10 +165,10 @@ jQuery( document ).ready( function ($) {
         return $( this ).removeClass( 'error match' );
       }
       $( this ).toggleClass( 'error', !/^\/[\s\S]+\/[i]?$/.test( val ) ).not( '.error' ).addClass( 'match' );
-    } ).bind( 'focus', function (e) { // we need 'function' here for 'this'.
+    } ).on( 'focus', function (e) { // we need 'function' here for 'this'.
       $( '.a-fail,.a-regexp' ).removeClass( 'match' );
       $( this ).removeClass( 'error match' );
       t.apply( this, [e] );
-    } ).bind( 'keyup', t );
+    } ).on( 'keyup', t );
   }
 } );
