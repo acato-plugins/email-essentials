@@ -183,13 +183,10 @@ class Plugin {
 
 		$config = self::get_config();
 		add_action( 'phpmailer_init', [ self::class, 'action_phpmailer_init' ] );
+		// Remember what the sender declared about the content type (after all other filters), before we change it.
+		add_filter( 'wp_mail', [ self::class, 'remember_content_type_header' ], PHP_INT_MAX );
+		add_filter( 'wp_mail_content_type', [ self::class, 'filter_wp_mail_content_type' ], PHP_INT_MAX );
 		if ( $config['is_html'] ) {
-			add_filter(
-				'wp_mail_content_type',
-				function () {
-					return 'text/html';
-				}
-			);
 			add_filter(
 				'wp_mail_charset',
 				function () {
@@ -1536,6 +1533,15 @@ class Plugin {
 
 		$mailer->Body = self::preserve_weird_url_display( $mailer->Body );
 
+		// A plain-text body can contain untrusted input (form submissions), so it is escaped, and shortcodes are only
+		// processed in emails declared as HTML, unless the site explicitly opts in to the old behaviour.
+		$body_handling  = self::get_body_handling( $mailer );
+		$is_plain_text  = 'plain' === $body_handling;
+		$run_shortcodes = $config['do_shortcodes'] && 'html' === $body_handling;
+		$plain_text     = $is_plain_text ? $mailer->Body : null;
+		// The content type information belongs to this email only.
+		self::content_type_info( false );
+
 		if ( $config['is_html'] || $config['enable_history'] ) {
 			$check_encoding_result = false;
 			if ( 'auto' === $config['content_precode'] && function_exists( 'mb_check_encoding' ) ) {
@@ -1554,7 +1560,15 @@ class Plugin {
 				}
 			}
 
+			if ( $is_plain_text ) {
+				$mailer->Body = self::plain_text_to_html( trim( $mailer->Body ) );
+			}
 			$mailer->Body = self::maybe_convert_to_html( $mailer->Body, $mailer->Subject, $mailer, $check_encoding_result ?: 'utf-8' );
+
+			// Before the CSS inliner, which decodes entities like &#91; (used to neutralise shortcodes in user input) back to [.
+			if ( $run_shortcodes ) {
+				$mailer->Body = do_shortcode( $mailer->Body );
+			}
 
 			$css = apply_filters_ref_array( 'acato_email_essentials_css', [ '', &$mailer ] );
 
@@ -1565,9 +1579,7 @@ class Plugin {
 			}
 
 			$mailer->isHTML( true );
-		}
-
-		if ( $config['do_shortcodes'] ) {
+		} elseif ( $run_shortcodes ) {
 			$mailer->Body = do_shortcode( $mailer->Body );
 		}
 
@@ -1633,12 +1645,10 @@ class Plugin {
 				false
 			);
 
-			// set the alternate body.
-			$mailer->AltBody = $body;
-
-			if ( $config['do_shortcodes'] ) {
-				$mailer->AltBody = do_shortcode( $mailer->AltBody );
-			}
+			// Set the alternate body. It is derived from the body, which has already been processed for shortcodes; a
+			// second pass would execute shortcodes that were neutralised (entity-encoded) in the HTML.
+			// A plain-text body is its own best alternative.
+			$mailer->AltBody = null !== $plain_text ? $plain_text : $body;
 		}
 
 		// Check if this is a debug request;.
@@ -1715,6 +1725,153 @@ class Plugin {
 	}
 
 	/**
+	 * Memory cell: what the sender of the current email declared about its content type.
+	 *
+	 * @param array|false|null $set Values to merge in ('header': a Content-Type header was given, 'type': the content
+	 *                              type after all filters), false to clear, null to only read.
+	 *
+	 * @return array|null
+	 */
+	private static function content_type_info( $set = null ) {
+		static $info;
+		if ( false === $set ) {
+			$info = null;
+		} elseif ( null !== $set ) {
+			$info = array_merge( (array) $info, $set );
+		}
+
+		return $info;
+	}
+
+	/**
+	 * Callback for filter wp_mail (last): remember whether the sender gave a Content-Type header.
+	 *
+	 * WordPress uses text/plain when there is none, which cannot be told apart from a declared text/plain later on.
+	 *
+	 * @param array $wp_mail The wp_mail data.
+	 *
+	 * @return array
+	 */
+	public static function remember_content_type_header( $wp_mail ) {
+		$headers = $wp_mail['headers'] ?? '';
+		if ( ! is_array( $headers ) ) {
+			$headers = explode( "\n", str_replace( "\r\n", "\n", (string) $headers ) );
+		}
+		$has_header = false;
+		foreach ( $headers as $name => $header ) {
+			$header = is_string( $name ) ? "$name: $header" : (string) $header;
+			if ( preg_match( '/^\s*content-type\s*:/i', $header ) ) {
+				$has_header = true;
+				break;
+			}
+		}
+		self::content_type_info( false );
+		self::content_type_info( [ 'header' => $has_header ] );
+
+		return $wp_mail;
+	}
+
+	/**
+	 * Callback for filter wp_mail_content_type (last): remember the content type, then force HTML when configured.
+	 *
+	 * @param string $content_type The content type.
+	 *
+	 * @return string
+	 */
+	public static function filter_wp_mail_content_type( $content_type ) {
+		self::content_type_info( [ 'type' => (string) $content_type ] );
+
+		return self::get_config()['is_html'] ? 'text/html' : $content_type;
+	}
+
+	/**
+	 * How should the body of the current email be handled?
+	 *
+	 * - 'plain': plain text, escaped when converted to HTML, no shortcodes.
+	 * - 'detected': sent as plain text (WordPress' default without a Content-Type header) but the body is an HTML
+	 *   document, see looks_like_html(); used as HTML, but no shortcodes, as nobody declared it trusted HTML.
+	 * - 'html': declared as HTML (or the site opted in to the old behaviour); used as-is, shortcodes are processed.
+	 *
+	 * @param EEMailer $mailer The mailer object.
+	 *
+	 * @return string 'plain', 'detected' or 'html'.
+	 */
+	public static function get_body_handling( $mailer ) {
+		$info = self::content_type_info();
+		// Not sent through wp_mail(), nothing is known: keep the old behaviour.
+		if ( ! $info || ! isset( $info['type'] ) ) {
+			return 'html';
+		}
+		if ( 0 !== strpos( strtolower( trim( $info['type'] ) ), 'text/plain' ) ) {
+			return 'html';
+		}
+		$handling = self::get_config()['plain_text_handling'];
+
+		/**
+		 * Treat a plain-text email as HTML, like earlier versions did: markup in the body is used as-is and shortcodes
+		 * are processed. Only do this for emails that never contain untrusted input, like form submissions.
+		 *
+		 * @param bool     $is_html Treat the plain-text email as HTML. Default: true when the "plain_text_handling"
+		 *                          setting is "html".
+		 * @param EEMailer $mailer  The mailer object.
+		 */
+		if ( apply_filters_ref_array( 'acato_email_essentials_plain_text_is_html', [ 'html' === $handling, &$mailer ] ) ) {
+			return 'html';
+		}
+		if ( 'escape' === $handling || ! empty( $info['header'] ) ) {
+			return 'plain';
+		}
+
+		return self::looks_like_html( $mailer->Body ) ? 'detected' : 'plain'; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- PHPMailer property.
+	}
+
+	/**
+	 * Is this body an HTML document? It must start with an HTML tag and end with one. Markup somewhere inside
+	 * otherwise plain text (like visitor input in a notification) does not count, because the sender, not the
+	 * visitor, controls the start of the email.
+	 *
+	 * @param string $body The email body.
+	 *
+	 * @return bool
+	 */
+	public static function looks_like_html( $body ) {
+		$body = trim( (string) $body );
+
+		return '>' === substr( $body, -1 ) && (bool) preg_match( '/^<(!doctype|html|head|body|table|div|p|h[1-6]|ul|ol|center|span|a|br|img|style|font|b|strong|em|i)\b/i', $body );
+	}
+
+	/**
+	 * Convert plain text to HTML: everything is escaped, line breaks are kept and URLs and email addresses become
+	 * links that show their own target, so a link cannot be disguised.
+	 *
+	 * @param string $text Plain text.
+	 *
+	 * @return string HTML.
+	 */
+	public static function plain_text_to_html( $text ) {
+		$pattern = '#\bhttps?://[^\s<>"\'`]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b#';
+		$html    = '';
+		$offset  = 0;
+		preg_match_all( $pattern, $text, $matches, PREG_OFFSET_CAPTURE );
+		foreach ( $matches[0] as [ $link, $position ] ) {
+			// Punctuation at the end belongs to the sentence, not to the URL; a closing parenthesis only when it has no
+			// opening one in the URL, like in https://en.wikipedia.org/wiki/Example_(disambiguation).
+			$link = rtrim( $link, '.,;:!?]}' );
+			while ( ')' === substr( $link, -1 ) && substr_count( $link, '(' ) < substr_count( $link, ')' ) ) {
+				$link = rtrim( substr( $link, 0, -1 ), '.,;:!?]}' );
+			}
+			$html .= esc_html( substr( $text, $offset, $position - $offset ) );
+			$href  = false === strpos( $link, '://' ) ? 'mailto:' . $link : $link;
+			$html .= '<a href="' . esc_url( $href ) . '">' . esc_html( $link ) . '</a>';
+
+			$offset = $position + strlen( $link );
+		}
+		$html .= esc_html( substr( $text, $offset ) );
+
+		return nl2br( $html );
+	}
+
+	/**
 	 * Convert a body to HTML, if not already HTML.
 	 *
 	 * @param string   $might_be_text The email body that might be text, might be HTML.
@@ -1788,7 +1945,7 @@ class Plugin {
 		if ( self::get_config()['is_html'] ) {
 			$css = apply_filters_ref_array( 'acato_email_essentials_css', [ '', &$mailer ] );
 
-			$head           = '<title>' . $subject . '</title><style type="text/css">' . $css . '</style>';
+			$head           = '<title>' . esc_html( $subject ) . '</title><style type="text/css">' . $css . '</style>';
 			$head           = apply_filters_ref_array( 'acato_email_essentials_head', [ $head, &$mailer ] );
 			$should_be_html = apply_filters_ref_array( 'acato_email_essentials_body', [ $should_be_html, &$mailer ] );
 			$should_be_html = htmlspecialchars_decode( htmlentities( $should_be_html ) );
@@ -1884,26 +2041,30 @@ class Plugin {
 	 */
 	public static function get_config( $raw = false ) {
 		$defaults = [
-			'smtp'                 => false,
-			'from_email'           => get_bloginfo( 'admin_email' ),
-			'from_name'            => self::get_hostname_by_blogurl(),
-			'is_html'              => true,
-			'alt_body'             => true,
-			'css_inliner'          => true,
-			'enable_smime'         => false,
-			'enable_dkim'          => false,
-			'spf_lookup_enabled'   => false,
-			'errors_to'            => get_bloginfo( 'admin_email' ),
-			'content_precode'      => false,
-			'SingleTo'             => true,
-			'do_shortcodes'        => true,
-			'enable_history'       => false,
-			'tracker_enabled'      => true,
-			'nginx_tracker'        => false,
-			'tracker_actual_image' => false,
-			'enable_queue'         => false,
-			'make_from_valid_when' => 'when_sender_invalid',
-			'make_from_valid'      => 'default',
+			'smtp'                       => false,
+			'from_email'                 => get_bloginfo( 'admin_email' ),
+			'from_name'                  => self::get_hostname_by_blogurl(),
+			'is_html'                    => true,
+			'alt_body'                   => true,
+			'css_inliner'                => true,
+			'enable_smime'               => false,
+			'enable_dkim'                => false,
+			'spf_lookup_enabled'         => false,
+			'errors_to'                  => get_bloginfo( 'admin_email' ),
+			'content_precode'            => false,
+			'SingleTo'                   => true,
+			'do_shortcodes'              => true,
+			'enable_history'             => false,
+			'tracker_enabled'            => true,
+			'nginx_tracker'              => false,
+			'tracker_actual_image'       => false,
+			'enable_queue'               => false,
+			'queue_attachment_storage'   => 'uploads',
+			'queue_attachment_path'      => '',
+			'queue_attachment_retention' => 7,
+			'make_from_valid_when'       => 'when_sender_invalid',
+			'make_from_valid'            => 'default',
+			'plain_text_handling'        => 'detect',
 		];
 
 		$defaults = (array) apply_filters( 'acato_email_essentials_defaults', $defaults );
@@ -1989,6 +2150,7 @@ class Plugin {
 		$settings['content_precode']      = array_key_exists( 'content_precode', $values ) && $values['content_precode'] ? $values['content_precode'] : false;
 		$settings['alt_body']             = array_key_exists( 'alt_body', $values ) && $values['alt_body'];
 		$settings['do_shortcodes']        = array_key_exists( 'do_shortcodes', $values ) && $values['do_shortcodes'];
+		$settings['plain_text_handling']  = in_array( $values['plain_text_handling'] ?? '', [ 'escape', 'detect', 'html' ], true ) ? $values['plain_text_handling'] : $settings['plain_text_handling'];
 		$settings['SingleTo']             = array_key_exists( 'SingleTo', $values ) && $values['SingleTo'];
 		$settings['spf_lookup_enabled']   = array_key_exists( 'spf_lookup_enabled', $values ) && $values['spf_lookup_enabled'];
 		$settings['enable_history']       = array_key_exists( 'enable_history', $values ) && $values['enable_history'];
@@ -1996,6 +2158,10 @@ class Plugin {
 		$settings['nginx_tracker']        = array_key_exists( 'nginx_tracker', $values ) && $values['nginx_tracker'];
 		$settings['tracker_actual_image'] = array_key_exists( 'tracker_actual_image', $values ) && $values['tracker_actual_image'];
 		$settings['enable_queue']         = array_key_exists( 'enable_queue', $values ) && $values['enable_queue'];
+
+		$settings['queue_attachment_storage']   = $values['queue_attachment_storage'] ?? $settings['queue_attachment_storage'];
+		$settings['queue_attachment_path']      = $values['queue_attachment_path'] ?? $settings['queue_attachment_path'];
+		$settings['queue_attachment_retention'] = isset( $values['queue_attachment_retention'] ) && (int) $values['queue_attachment_retention'] >= 0 ? (int) $values['queue_attachment_retention'] : $settings['queue_attachment_retention'];
 
 		$settings['enable_smime']         = array_key_exists( 'enable_smime', $values ) && $values['enable_smime'] ? '1' : '0';
 		$settings['certfolder']           = array_key_exists( 'certfolder', $values ) && $values['certfolder'] ? $values['certfolder'] : '';
@@ -2172,39 +2338,43 @@ class Plugin {
 		// Define field sanitization rules.
 		$field_rules = [
 			// Booleans.
-			'smtp-enabled'         => 'boolean',
-			'is_html'              => 'boolean',
-			'css_inliner'          => 'boolean',
-			'alt_body'             => 'boolean',
-			'do_shortcodes'        => 'boolean',
-			'SingleTo'             => 'boolean',
-			'spf_lookup_enabled'   => 'boolean',
-			'enable_history'       => 'boolean',
-			'tracker_enabled'      => 'boolean',
-			'nginx_tracker'        => 'boolean',
-			'tracker_actual_image' => 'boolean',
-			'enable_queue'         => 'boolean',
-			'enable_smime'         => 'boolean',
-			'enable_dkim'          => 'boolean',
+			'smtp-enabled'               => 'boolean',
+			'is_html'                    => 'boolean',
+			'css_inliner'                => 'boolean',
+			'alt_body'                   => 'boolean',
+			'do_shortcodes'              => 'boolean',
+			'SingleTo'                   => 'boolean',
+			'spf_lookup_enabled'         => 'boolean',
+			'enable_history'             => 'boolean',
+			'tracker_enabled'            => 'boolean',
+			'nginx_tracker'              => 'boolean',
+			'tracker_actual_image'       => 'boolean',
+			'enable_queue'               => 'boolean',
+			'enable_smime'               => 'boolean',
+			'enable_dkim'                => 'boolean',
 			// Strings.
-			'from_name'            => 'text',
-			'host'                 => 'text',
-			'username'             => 'text',
-			'password'             => 'text',
-			'certfolder'           => 'path',
-			'dkimfolder'           => 'path',
+			'from_name'                  => 'text',
+			'host'                       => 'text',
+			'username'                   => 'text',
+			'password'                   => 'text',
+			'certfolder'                 => 'path',
+			'dkimfolder'                 => 'path',
+			'queue_attachment_path'      => 'absolute_path',
 			// Emails.
-			'from_email'           => 'email',
-			'errors_to'            => 'email',
+			'from_email'                 => 'email',
+			'errors_to'                  => 'email',
 			// Integers.
-			'port'                 => 'integer',
-			'timeout'              => 'integer',
+			'port'                       => 'integer',
+			'timeout'                    => 'integer',
+			'queue_attachment_retention' => 'integer',
 			// Text/HTML content.
-			'content_precode'      => 'textarea',
+			'content_precode'            => 'textarea',
 			// Select options (predefined values).
-			'secure'               => [ '', 'tls', 'ssl', 'tls-', 'ssl-' ],
-			'make_from_valid'      => [ '', 'default', 'noreply', 'custom' ],
-			'make_from_valid_when' => [ 'when_sender_invalid', 'always', 'never' ],
+			'secure'                     => [ '', 'tls', 'ssl', 'tls-', 'ssl-' ],
+			'make_from_valid'            => [ '', 'default', 'noreply', 'custom' ],
+			'make_from_valid_when'       => [ 'when_sender_invalid', 'always', 'never' ],
+			'queue_attachment_storage'   => [ 'uploads', 'temp', 'custom' ],
+			'plain_text_handling'        => [ 'escape', 'detect', 'html' ],
 		];
 
 		foreach ( $settings as $key => $value ) {
@@ -2237,6 +2407,11 @@ class Plugin {
 
 				case 'integer':
 					$sanitized[ $key ] = (int) $value;
+					break;
+
+				case 'absolute_path':
+					// Only remove control characters; Queue::validate_attachment_storage_path() checks the folder itself.
+					$sanitized[ $key ] = trim( (string) preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $value ) );
 					break;
 
 				case 'path':
@@ -2289,8 +2464,22 @@ class Plugin {
 					if ( 'default' === ( $new_config['make_from_valid'] ?? '' ) && ! self::i_am_allowed_to_send_in_name_of( $defmail ) ) {
 						$new_config['make_from_valid'] = 'noreply';
 					}
+					$message = __( 'Settings saved.', 'email-essentials' );
+					// Only accept a custom attachment folder that passes all checks; otherwise keep the previous location.
+					if ( 'custom' === ( $new_config['queue_attachment_storage'] ?? '' ) ) {
+						$valid = Queue::validate_attachment_storage_path( $new_config['queue_attachment_path'] ?? '' );
+						if ( is_wp_error( $valid ) ) {
+							$old_config                             = self::get_config();
+							$new_config['queue_attachment_storage'] = $old_config['queue_attachment_storage'];
+							$new_config['queue_attachment_path']    = $old_config['queue_attachment_path'];
+							// translators: %s: the reason the folder was rejected.
+							$message .= ' ' . sprintf( __( 'The folder for queued attachments was not changed: %s', 'email-essentials' ), $valid->get_error_message() );
+						} else {
+							$new_config['queue_attachment_path'] = $valid;
+						}
+					}
 					self::set_config( $new_config );
-					set_transient( 'acato_email_essentials_admin_message', __( 'Settings saved.', 'email-essentials' ), 5 );
+					set_transient( 'acato_email_essentials_admin_message', $message, 5 );
 					wp_safe_redirect( remove_query_arg( 'wpes-nonce' ) );
 					exit;
 				case __( 'Send sample mail', 'email-essentials' ):
@@ -2321,7 +2510,7 @@ class Plugin {
 						$send_email_to,
 						self::dummy_subject(),
 						self::dummy_content(),
-						[ 'X-Priority: 5', 'From: ' . $send_email_from ]
+						array_merge( [ 'X-Priority: 5', 'From: ' . $send_email_from ], self::get_config()['is_html'] ? [ 'Content-Type: text/html; charset=UTF-8' ] : [] )
 					);
 					self::$debug = ob_get_clean();
 					if ( $result ) {
