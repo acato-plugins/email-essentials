@@ -1533,10 +1533,11 @@ class Plugin {
 
 		$mailer->Body = self::preserve_weird_url_display( $mailer->Body );
 
-		// A plain-text body can contain untrusted input (form submissions), so it is escaped and shortcodes are not
-		// processed, unless the site explicitly opts in to the old behaviour.
-		$is_plain_text  = self::is_plain_text( $mailer );
-		$run_shortcodes = $config['do_shortcodes'] && ! $is_plain_text;
+		// A plain-text body can contain untrusted input (form submissions), so it is escaped, and shortcodes are only
+		// processed in emails declared as HTML, unless the site explicitly opts in to the old behaviour.
+		$body_handling  = self::get_body_handling( $mailer );
+		$is_plain_text  = 'plain' === $body_handling;
+		$run_shortcodes = $config['do_shortcodes'] && 'html' === $body_handling;
 		$plain_text     = $is_plain_text ? $mailer->Body : null;
 		// The content type information belongs to this email only.
 		self::content_type_info( false );
@@ -1784,38 +1785,44 @@ class Plugin {
 	}
 
 	/**
-	 * Should the current email be handled as plain text (escaped, no shortcodes)?
+	 * How should the body of the current email be handled?
 	 *
-	 * Yes when the sender declared text/plain with a Content-Type header. Without that header WordPress defaults to
-	 * text/plain, so then the body decides: it is only handled as HTML when it is an HTML document, see
-	 * looks_like_html().
+	 * - 'plain': plain text, escaped when converted to HTML, no shortcodes.
+	 * - 'detected': sent as plain text (WordPress' default without a Content-Type header) but the body is an HTML
+	 *   document, see looks_like_html(); used as HTML, but no shortcodes, as nobody declared it trusted HTML.
+	 * - 'html': declared as HTML (or the site opted in to the old behaviour); used as-is, shortcodes are processed.
 	 *
 	 * @param EEMailer $mailer The mailer object.
 	 *
-	 * @return bool
+	 * @return string 'plain', 'detected' or 'html'.
 	 */
-	public static function is_plain_text( $mailer ) {
+	public static function get_body_handling( $mailer ) {
 		$info = self::content_type_info();
 		// Not sent through wp_mail(), nothing is known: keep the old behaviour.
 		if ( ! $info || ! isset( $info['type'] ) ) {
-			return false;
+			return 'html';
 		}
 		if ( 0 !== strpos( strtolower( trim( $info['type'] ) ), 'text/plain' ) ) {
-			return false;
+			return 'html';
 		}
+		$handling = self::get_config()['plain_text_handling'];
 
 		/**
 		 * Treat a plain-text email as HTML, like earlier versions did: markup in the body is used as-is and shortcodes
 		 * are processed. Only do this for emails that never contain untrusted input, like form submissions.
 		 *
-		 * @param bool     $is_html Treat the plain-text email as HTML. Default: the "plain_text_as_html" setting.
+		 * @param bool     $is_html Treat the plain-text email as HTML. Default: true when the "plain_text_handling"
+		 *                          setting is "html".
 		 * @param EEMailer $mailer  The mailer object.
 		 */
-		if ( apply_filters_ref_array( 'acato_email_essentials_plain_text_is_html', [ (bool) self::get_config()['plain_text_as_html'], &$mailer ] ) ) {
-			return false;
+		if ( apply_filters_ref_array( 'acato_email_essentials_plain_text_is_html', [ 'html' === $handling, &$mailer ] ) ) {
+			return 'html';
+		}
+		if ( 'escape' === $handling || ! empty( $info['header'] ) ) {
+			return 'plain';
 		}
 
-		return ! empty( $info['header'] ) || ! self::looks_like_html( $mailer->Body ); // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- PHPMailer property.
+		return self::looks_like_html( $mailer->Body ) ? 'detected' : 'plain'; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- PHPMailer property.
 	}
 
 	/**
@@ -2047,7 +2054,7 @@ class Plugin {
 			'content_precode'      => false,
 			'SingleTo'             => true,
 			'do_shortcodes'        => true,
-			'plain_text_as_html'   => false,
+			'plain_text_handling'  => 'detect',
 			'enable_history'       => false,
 			'tracker_enabled'      => true,
 			'nginx_tracker'        => false,
@@ -2140,7 +2147,7 @@ class Plugin {
 		$settings['content_precode']      = array_key_exists( 'content_precode', $values ) && $values['content_precode'] ? $values['content_precode'] : false;
 		$settings['alt_body']             = array_key_exists( 'alt_body', $values ) && $values['alt_body'];
 		$settings['do_shortcodes']        = array_key_exists( 'do_shortcodes', $values ) && $values['do_shortcodes'];
-		$settings['plain_text_as_html']   = array_key_exists( 'plain_text_as_html', $values ) && $values['plain_text_as_html'];
+		$settings['plain_text_handling']  = in_array( $values['plain_text_handling'] ?? '', [ 'escape', 'detect', 'html' ], true ) ? $values['plain_text_handling'] : $settings['plain_text_handling'];
 		$settings['SingleTo']             = array_key_exists( 'SingleTo', $values ) && $values['SingleTo'];
 		$settings['spf_lookup_enabled']   = array_key_exists( 'spf_lookup_enabled', $values ) && $values['spf_lookup_enabled'];
 		$settings['enable_history']       = array_key_exists( 'enable_history', $values ) && $values['enable_history'];
@@ -2329,7 +2336,6 @@ class Plugin {
 			'css_inliner'          => 'boolean',
 			'alt_body'             => 'boolean',
 			'do_shortcodes'        => 'boolean',
-			'plain_text_as_html'   => 'boolean',
 			'SingleTo'             => 'boolean',
 			'spf_lookup_enabled'   => 'boolean',
 			'enable_history'       => 'boolean',
@@ -2358,6 +2364,7 @@ class Plugin {
 			'secure'               => [ '', 'tls', 'ssl', 'tls-', 'ssl-' ],
 			'make_from_valid'      => [ '', 'default', 'noreply', 'custom' ],
 			'make_from_valid_when' => [ 'when_sender_invalid', 'always', 'never' ],
+			'plain_text_handling'  => [ 'escape', 'detect', 'html' ],
 		];
 
 		foreach ( $settings as $key => $value ) {
@@ -2474,7 +2481,7 @@ class Plugin {
 						$send_email_to,
 						self::dummy_subject(),
 						self::dummy_content(),
-						[ 'X-Priority: 5', 'From: ' . $send_email_from ]
+						array_merge( [ 'X-Priority: 5', 'From: ' . $send_email_from ], self::get_config()['is_html'] ? [ 'Content-Type: text/html; charset=UTF-8' ] : [] )
 					);
 					self::$debug = ob_get_clean();
 					if ( $result ) {
