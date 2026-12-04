@@ -857,6 +857,24 @@ $acato_email_essentials_dkim_identities  = [];
 							<?php print wp_kses_post( __( 'This will derive text-ish body from html body as AltBody', 'email-essentials' ) ); ?>
 						</div>
 						<div class="wpes-form-item">
+							<label for="plain_text_as_html">
+								<?php print wp_kses_post( __( 'Treat plain-text emails as HTML (old behaviour)', 'email-essentials' ) ); ?>
+							</label>
+							<input
+								<?php checked( ! empty( $acato_email_essentials_config['plain_text_as_html'] ) ); ?>
+								type="checkbox"
+								name="settings[plain_text_as_html]"
+								value="1"
+								id="plain_text_as_html"/>
+						</div>
+						<div class="wpes-notice--warning">
+							<?php
+							print esc_html__( 'Plain-text emails are escaped when they are converted to HTML, and shortcodes in them are not processed, because they can contain input from visitors, like form submissions. An email without a content type counts as HTML only when the body is a complete HTML document (it starts and ends with an HTML tag).', 'email-essentials' ) . ' ';
+							// translators: %s: the name of a filter.
+							print wp_kses_post( sprintf( __( 'Only enable this when a plugin sends HTML as plain text and no email contains visitor input. Developers can use the filter %s for specific emails instead.', 'email-essentials' ), '<code>acato_email_essentials_plain_text_is_html</code>' ) );
+							?>
+						</div>
+						<div class="wpes-form-item">
 							<label for="do_shortcodes">
 								<?php print wp_kses_post( __( 'Process the body with <code>do_shortcode()</code>', 'email-essentials' ) ); ?>
 							</label>
