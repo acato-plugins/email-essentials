@@ -251,11 +251,18 @@ class Queue_List_Table extends WP_List_Table {
 				exit;
 
 			case 'resend':
+				$skipped = 0;
 				foreach ( $ids as $id ) {
 					// Without the attachment data (removed after the retention period) the email cannot be resent as it was.
-					if ( Queue::is_status( $id, Queue::SENT ) && ! Queue::attachments_purged( $id ) ) {
+					if ( Queue::is_status( $id, Queue::SENT ) && Queue::attachments_purged( $id ) ) {
+						++$skipped;
+					} elseif ( Queue::is_status( $id, Queue::SENT ) ) {
 						self::set_status( $id, Queue::FRESH );
 					}
+				}
+				if ( $skipped ) {
+					// translators: %d: a number of emails.
+					set_transient( 'acato_email_essentials_admin_message', sprintf( _n( '%d email was not resent, because its attachments were already removed.', '%d emails were not resent, because their attachments were already removed.', $skipped, 'email-essentials' ), $skipped ), 5 );
 				}
 				wp_safe_redirect( remove_query_arg( 'wpes-action' ) );
 				exit;

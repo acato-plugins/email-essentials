@@ -2002,7 +2002,7 @@ class Plugin {
 
 		$settings['queue_attachment_storage']   = $values['queue_attachment_storage'] ?? $settings['queue_attachment_storage'];
 		$settings['queue_attachment_path']      = $values['queue_attachment_path'] ?? $settings['queue_attachment_path'];
-		$settings['queue_attachment_retention'] = isset( $values['queue_attachment_retention'] ) ? max( 0, (int) $values['queue_attachment_retention'] ) : $settings['queue_attachment_retention'];
+		$settings['queue_attachment_retention'] = isset( $values['queue_attachment_retention'] ) && (int) $values['queue_attachment_retention'] >= 0 ? (int) $values['queue_attachment_retention'] : $settings['queue_attachment_retention'];
 
 		$settings['enable_smime']         = array_key_exists( 'enable_smime', $values ) && $values['enable_smime'] ? '1' : '0';
 		$settings['certfolder']           = array_key_exists( 'certfolder', $values ) && $values['certfolder'] ? $values['certfolder'] : '';

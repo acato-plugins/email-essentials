@@ -683,7 +683,10 @@ $acato_email_essentials_dkim_identities  = [];
 
 					<div class="wpes-form on-enable_queue">
 						<p class="wpes-field-description">
-							<?php print wp_kses_post( __( 'Attachments of held emails are stored in the database. When the email is sent, they are written to a temporary folder, which is removed after 5 minutes.', 'email-essentials' ) ); ?>
+							<?php
+							// translators: %d: a number of minutes.
+							print wp_kses_post( sprintf( __( 'Attachments of held emails are stored in the database. When the email is sent, they are written to a temporary folder, which is removed after %d minutes.', 'email-essentials' ), (int) ceil( Queue::ATTACHMENT_FILE_LIFETIME / MINUTE_IN_SECONDS ) ) );
+							?>
 						</p>
 						<div class="wpes-radio-list">
 							<?php
@@ -732,7 +735,7 @@ $acato_email_essentials_dkim_identities  = [];
 								?>
 							</div>
 							<?php
-						} elseif ( $acato_email_essentials_config['enable_queue'] && 'uploads' !== $acato_email_essentials_config['queue_attachment_storage'] && Plugin::path_is_in_web_root( Queue::get_attachment_storage_base() ) ) {
+						} elseif ( $acato_email_essentials_config['enable_queue'] && Plugin::path_is_in_web_root( Queue::get_attachment_storage_base() ) ) {
 							?>
 							<div class="wpes-notice--warning">
 								<?php print wp_kses_post( __( 'The folder for attachments is inside the website. It is protected with .htaccess and index.php, but that does not work on every web server (for example nginx). A folder outside the website is recommended.', 'email-essentials' ) ); ?>
