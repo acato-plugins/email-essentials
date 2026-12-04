@@ -20,6 +20,22 @@ class Queue {
 	const BLOCK   = 9;
 
 	/**
+	 * Seconds a temporary attachment folder is kept after it was written, so a mail sent with a delay (by another
+	 * plugin hooked into wp_mail) still finds its files.
+	 */
+	const ATTACHMENT_FILE_LIFETIME = 300;
+
+	/**
+	 * Name of the folder, inside the configured storage location, that holds the temporary attachment folders.
+	 */
+	const ATTACHMENT_FOLDER = 'mail_queue_atts';
+
+	/**
+	 * Serialized value of the attachments column after the attachment data was removed (retention).
+	 */
+	const ATTACHMENTS_PURGED = 'N;';
+
+	/**
 	 * Get singleton instance.
 	 *
 	 * @return Queue
@@ -301,6 +317,9 @@ class Queue {
 	/**
 	 * Get database-ready attachments.
 	 *
+	 * The attachments are stored as file name => base64 encoded contents. File names are made unique, so two
+	 * attachments with the same name from different folders are both kept.
+	 *
 	 * @param array $mail_data A wp_mail data array.
 	 */
 	public function get_attachment_data( $mail_data ) {
@@ -310,75 +329,334 @@ class Queue {
 		if ( ! is_array( $mail_data['attachments'] ) ) {
 			$mail_data['attachments'] = [ $mail_data['attachments'] ];
 		}
-		$mail_data['attachments'] = array_combine( array_map( 'basename', $mail_data['attachments'] ), $mail_data['attachments'] );
-		foreach ( $mail_data['attachments'] as $filename => $path ) {
+		$attachments = [];
+		foreach ( $mail_data['attachments'] as $key => $path ) {
+			// Since WordPress 6.2, a string key is the file name to use in the email.
+			$filename = self::unique_filename( is_string( $key ) ? $key : basename( $path ), $attachments );
 			// @phpcs:disable WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
 			// @phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-			$mail_data['attachments'][ $filename ] = base64_encode( file_get_contents( $path ) );
+			$attachments[ $filename ] = base64_encode( (string) file_get_contents( $path ) );
 			// @phpcs:enable WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
 			// @phpcs:enable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		}
 
-		return $mail_data['attachments'];
+		return $attachments;
+	}
+
+	/**
+	 * Make a file name unique within a list of attachments, by adding -1, -2, etc. before the extension.
+	 *
+	 * @param string $filename    The file name.
+	 * @param array  $attachments The attachments so far, keyed by file name.
+	 *
+	 * @return string
+	 */
+	private static function unique_filename( $filename, $attachments ) {
+		$unique = $filename;
+		$info   = pathinfo( $filename );
+		$suffix = isset( $info['extension'] ) ? '.' . $info['extension'] : '';
+		for ( $i = 1; isset( $attachments[ $unique ] ); $i++ ) {
+			$unique = $info['filename'] . '-' . $i . $suffix;
+		}
+
+		return $unique;
 	}
 
 	/**
 	 * Restore attachment data for sending with wp_mail.
 	 *
+	 * Every mail gets its own temporary folder. Since WordPress 6.2 the files are written without their original name
+	 * and extension (so nothing executable ends up on disk) and the original name is passed to wp_mail as key.
+	 * The folders are removed by cleanup_attachment_files() after ATTACHMENT_FILE_LIFETIME seconds.
+	 *
 	 * @param array $mail_data A wp_mail data array.
+	 *
+	 * @return array|false The attachments for wp_mail, or false if the files could not be written.
 	 */
 	public function restore_attachment_data( $mail_data ) {
 		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
 		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_chmod
 		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-		$tmp = wp_upload_dir();
-		$tmp = $tmp['basedir'];
-		$tmp = "$tmp/mail_queue_atts";
-		if ( ! is_dir( $tmp ) ) {
-			mkdir( $tmp );
-			chmod( $tmp, 0777 );
+		global $wp_version;
+		// Unserialize returns false for corrupted data, purged data is null.
+		$attachments = is_array( $mail_data['attachments'] ) ? $mail_data['attachments'] : [];
+		if ( ! $attachments ) {
+			return [];
+		}
+
+		$tmp = self::get_attachment_folder();
+		if ( ! $tmp ) {
+			return false;
 		}
 		$tmp .= '/' . $this->mail_token();
-		if ( ! is_dir( $tmp ) ) {
-			mkdir( $tmp );
-			chmod( $tmp, 0777 );
+		if ( ! is_dir( $tmp ) && ! mkdir( $tmp ) ) {
+			return false;
 		}
-		// Unserialize returns false for corrupted data.
-		$mail_data['attachments'] = is_array( $mail_data['attachments'] ) ? $mail_data['attachments'] : [];
-		foreach ( $mail_data['attachments'] as $filename => $data ) {
-			// @phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
-			$data = base64_decode( $data );
-			if ( ! is_file( $data ) ) {
-				// @phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_read_file_put_contents
-				file_put_contents( "$tmp/$filename", $data );
-				$data = "$tmp/$filename";
-			}
-			$mail_data['attachments'][ $filename ] = $data;
-		}
-		$mail_data['attachments'] = array_values( $mail_data['attachments'] );
+		// Intentionally world-writable, so the files can be maintained over SSH on hosting where the web server runs as a different user.
+		chmod( $tmp, 0777 );
 
-		return $mail_data['attachments'];
+		$named    = version_compare( $wp_version, '6.2', '>=' );
+		$restored = [];
+		$index    = 0;
+		foreach ( $attachments as $filename => $data ) {
+			$filename = sanitize_file_name( (string) $filename );
+			$file     = $tmp . '/' . ( $named ? 'attachment-' . ( ++$index ) : $filename );
+			// @phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
+			if ( false === file_put_contents( $file, base64_decode( $data ) ) ) {
+				return false;
+			}
+			if ( $named ) {
+				$restored[ $filename ] = $file;
+			} else {
+				$restored[] = $file;
+			}
+		}
+
+		return $restored;
 		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
-		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
 		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_chmod
 		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
 	}
 
 	/**
-	 * Generate a mail token (and keep using it until call-end).
+	 * Generate a unique mail token, used as folder name for the attachments of one mail.
+	 *
+	 * @return string 32 hexadecimal characters.
+	 */
+	private function mail_token() {
+		// We don't care about the value, as long as it is absolutely unique.
+		return md5( microtime( true ) . Plugin::server_remote_addr() . wp_rand( 0, PHP_INT_MAX ) );
+	}
+
+	/**
+	 * Get the base path (the configured storage location) for temporary attachment files.
+	 *
+	 * @param array|null $config The plugin config, null for the current config.
 	 *
 	 * @return string
 	 */
-	private function mail_token() {
-		static $token;
-		if ( ! $token ) {
-			$remote_addr = Plugin::server_remote_addr();
-			// We don't care about the value, as long as it is absolutely unique for this request.
-			$token = md5( microtime( true ) . $remote_addr . wp_rand( 0, PHP_INT_MAX ) );
+	public static function get_attachment_storage_base( $config = null ) {
+		$config = $config ?? Plugin::get_config();
+		switch ( $config['queue_attachment_storage'] ?? 'uploads' ) {
+			case 'temp':
+				$base = get_temp_dir();
+				break;
+			case 'custom':
+				$base = (string) ( $config['queue_attachment_path'] ?? '' );
+				break;
+			default:
+				$base = wp_upload_dir( null, false )['basedir'];
+				break;
 		}
 
-		return $token;
+		return untrailingslashit( $base );
+	}
+
+	/**
+	 * Get (and prepare) the folder for temporary attachment files.
+	 *
+	 * The folder is created when missing, and protected against web access when it is inside the website.
+	 *
+	 * @param string|null $base The storage location, null for the configured one.
+	 *
+	 * @return string|false The folder, or false when it cannot be used.
+	 */
+	public static function get_attachment_folder( $base = null ) {
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_chmod
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		$base = $base ?? self::get_attachment_storage_base();
+		if ( ! $base || ! is_dir( $base ) ) {
+			return false;
+		}
+		$folder = $base . '/' . self::ATTACHMENT_FOLDER;
+		if ( ! is_dir( $folder ) ) {
+			if ( ! is_writable( $base ) || ! mkdir( $folder ) ) {
+				return false;
+			}
+			// Intentionally world-writable, see restore_attachment_data().
+			chmod( $folder, 0777 );
+		}
+		if ( ! is_writable( $folder ) ) {
+			return false;
+		}
+
+		// Protect against web access. Written when missing, regardless of the location; harmless outside the website.
+		if ( ! is_file( $folder . '/index.php' ) ) {
+			file_put_contents( $folder . '/index.php', "<?php\n// Silence is golden.\n" );
+		}
+		if ( ! is_file( $folder . '/.htaccess' ) ) {
+			file_put_contents( $folder . '/.htaccess', "<IfModule mod_authz_core.c>\n\tRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n\tOrder deny,allow\n\tDeny from all\n</IfModule>\n" );
+		}
+
+		self::remember_attachment_folder( $folder );
+
+		return $folder;
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_chmod
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_is_writable
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+	}
+
+	/**
+	 * Remember a folder that holds temporary attachment files, so it is cleaned up even after the storage location changed.
+	 *
+	 * @param string $folder The folder.
+	 */
+	private static function remember_attachment_folder( $folder ) {
+		$folders = (array) get_option( 'acato_email_essentials_queue_attachment_folders', [] );
+		if ( ! in_array( $folder, $folders, true ) ) {
+			$folders[] = $folder;
+			update_option( 'acato_email_essentials_queue_attachment_folders', $folders, false );
+		}
+	}
+
+	/**
+	 * Validate a custom storage location for temporary attachment files.
+	 *
+	 * @param string $path The path as entered by the admin.
+	 *
+	 * @return string|\WP_Error The resolved path, or an error explaining why it cannot be used.
+	 */
+	public static function validate_attachment_storage_path( $path ) {
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		// phpcs:disable WordPress.WP.AlternativeFunctions.unlink_unlink
+		$path = trim( (string) $path );
+		if ( '' === $path ) {
+			return new \WP_Error( 'empty', __( 'No folder was entered.', 'email-essentials' ) );
+		}
+		if ( '/' !== substr( $path, 0, 1 ) ) {
+			return new \WP_Error( 'relative', __( 'The folder must be an absolute path, starting with a /.', 'email-essentials' ) );
+		}
+		if ( preg_match( '#(^|/)\.\.(/|$)#', $path ) ) {
+			return new \WP_Error( 'traversal', __( 'The folder may not contain "..".', 'email-essentials' ) );
+		}
+		$real = realpath( $path );
+		if ( ! $real || ! is_dir( $real ) ) {
+			return new \WP_Error( 'missing', __( 'The folder does not exist. Please create it first.', 'email-essentials' ) );
+		}
+		if ( '/' === $real ) {
+			return new \WP_Error( 'root', __( 'The root of the file system cannot be used.', 'email-essentials' ) );
+		}
+
+		// Never inside code folders.
+		$forbidden = [ ABSPATH . 'wp-admin', ABSPATH . WPINC, WP_PLUGIN_DIR, WPMU_PLUGIN_DIR, get_theme_root() ];
+		foreach ( $forbidden as $code_folder ) {
+			$code_folder = realpath( $code_folder );
+			if ( $code_folder && ( $real === $code_folder || 0 === strpos( $real . '/', $code_folder . '/' ) ) ) {
+				// translators: %s: a path.
+				return new \WP_Error( 'code', sprintf( __( 'The folder may not be inside %s.', 'email-essentials' ), $code_folder ) );
+			}
+		}
+
+		$folder = self::get_attachment_folder( $real );
+		if ( ! $folder ) {
+			// translators: %s: a path.
+			return new \WP_Error( 'not_writable', sprintf( __( 'The folder %s is not writable for the web server.', 'email-essentials' ), $real . '/' . self::ATTACHMENT_FOLDER ) );
+		}
+
+		// Write, read back and remove a probe file.
+		$probe = $folder . '/probe-' . wp_generate_password( 12, false );
+		$token = wp_generate_password( 32, false );
+		$ok    = false !== file_put_contents( $probe, $token ) && file_get_contents( $probe ) === $token;
+		if ( is_file( $probe ) ) {
+			unlink( $probe );
+		}
+		if ( ! $ok ) {
+			// translators: %s: a path.
+			return new \WP_Error( 'probe', sprintf( __( 'A test file could not be written to and read from %s.', 'email-essentials' ), $folder ) );
+		}
+
+		return $real;
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		// phpcs:enable WordPress.WP.AlternativeFunctions.unlink_unlink
+	}
+
+	/**
+	 * Remove temporary attachment folders older than ATTACHMENT_FILE_LIFETIME seconds, in the current and all
+	 * previously used storage locations (including the pre-6.2 uploads location).
+	 */
+	public static function cleanup_attachment_files() {
+		// phpcs:disable WordPress.WP.AlternativeFunctions.unlink_unlink
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_rmdir
+		$folders   = (array) get_option( 'acato_email_essentials_queue_attachment_folders', [] );
+		$folders[] = wp_upload_dir( null, false )['basedir'] . '/' . self::ATTACHMENT_FOLDER;
+		$current   = self::get_attachment_storage_base() . '/' . self::ATTACHMENT_FOLDER;
+		$keep      = [];
+		$threshold = time() - self::ATTACHMENT_FILE_LIFETIME;
+
+		foreach ( array_unique( $folders ) as $folder ) {
+			if ( ! is_dir( $folder ) ) {
+				continue;
+			}
+			$left = 0;
+			foreach ( (array) scandir( $folder ) as $token ) {
+				// Only touch folders created by us; never anything else in a (custom) location.
+				if ( ! preg_match( '/^[a-f0-9]{32}$/', $token ) || ! is_dir( "$folder/$token" ) ) {
+					continue;
+				}
+				if ( filemtime( "$folder/$token" ) >= $threshold ) {
+					++$left;
+					continue;
+				}
+				foreach ( (array) scandir( "$folder/$token" ) as $file ) {
+					if ( is_file( "$folder/$token/$file" ) ) {
+						unlink( "$folder/$token/$file" );
+					}
+				}
+				if ( ! rmdir( "$folder/$token" ) ) {
+					++$left;
+				}
+			}
+			if ( $left || $folder === $current ) {
+				$keep[] = $folder;
+			}
+		}
+
+		if ( array_values( (array) get_option( 'acato_email_essentials_queue_attachment_folders', [] ) ) !== $keep ) {
+			update_option( 'acato_email_essentials_queue_attachment_folders', $keep, false );
+		}
+		// phpcs:enable WordPress.WP.AlternativeFunctions.unlink_unlink
+		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_rmdir
+	}
+
+	/**
+	 * Get the number of days the attachment data of sent emails is kept in the database.
+	 *
+	 * @return int
+	 */
+	public static function get_attachment_retention() {
+		$config = Plugin::get_config();
+
+		return max( 0, (int) ( $config['queue_attachment_retention'] ?? 7 ) );
+	}
+
+	/**
+	 * Remove the attachment data of sent emails that are older than the retention period.
+	 *
+	 * @param int|null $id Only this queue item, null for all.
+	 */
+	public static function purge_attachment_data( $id = null ) {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->prefix}acato_email_essentials_queue SET attachments = %s WHERE status = %d AND dt <= %s AND attachments NOT IN (%s, %s) AND ( 0 = %d OR id = %d )", self::ATTACHMENTS_PURGED, self::SENT, gmdate( 'Y-m-d H:i:s', time() - self::get_attachment_retention() * DAY_IN_SECONDS ), self::ATTACHMENTS_PURGED, serialize( [] ), (int) $id, (int) $id ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize
+	}
+
+	/**
+	 * Has the attachment data of a queue item been removed (retention)?
+	 *
+	 * @param int $mail_id The queued item ID.
+	 *
+	 * @return bool
+	 */
+	public static function attachments_purged( $mail_id ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		return self::ATTACHMENTS_PURGED === $wpdb->get_var( $wpdb->prepare( "SELECT attachments FROM {$wpdb->prefix}acato_email_essentials_queue WHERE id = %d", $mail_id ) );
 	}
 
 	/**
@@ -402,11 +680,31 @@ class Queue {
 	 * Implementation of wp action wp_footer .
 	 */
 	public static function maybe_send_batch() {
-		$last = get_option( 'acato_email_essentials_last_batch_sent', '0' );
-		$now  = gmdate( 'YmdHi' );
-		if ( $last < $now ) {
-			update_option( 'acato_email_essentials_last_batch_sent', $now );
-			self::send_batch();
+		global $wpdb;
+		$option = 'acato_email_essentials_last_batch_sent';
+		$last   = get_option( $option, '0' );
+		$now    = gmdate( 'YmdHi' );
+		if ( $last >= $now ) {
+			return;
+		}
+		if ( false === $last ) {
+			add_option( $option, '0' );
+		}
+		// Claim this minute atomically, so parallel requests do not send the same batch twice.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$claimed = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value < %s", $now, $option, $now ) );
+		wp_cache_delete( $option, 'options' );
+		wp_cache_delete( 'alloptions', 'options' );
+		if ( 1 !== $claimed ) {
+			return;
+		}
+
+		self::send_batch();
+
+		self::cleanup_attachment_files();
+		if ( ! get_transient( 'acato_email_essentials_queue_purge' ) ) {
+			set_transient( 'acato_email_essentials_queue_purge', 1, HOUR_IN_SECONDS );
+			self::purge_attachment_data();
 		}
 	}
 
@@ -437,14 +735,29 @@ class Queue {
 		if ( ! is_array( $mail_data ) ) {
 			return;
 		}
-		self::instance()->set_skip_queue( true );
-		$mail_data = array_map( 'unserialize', $mail_data );
-		self::set_status( $id, self::SENDING );
+		// Claim the item atomically, so parallel queue runs do not send it twice.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$claimed = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->prefix}acato_email_essentials_queue SET status = %d WHERE id = %d AND status = %d", self::SENDING, $id, self::FRESH ) );
+		if ( 1 !== $claimed ) {
+			return;
+		}
+		$mail_data   = array_map( 'unserialize', $mail_data );
+		$attachments = self::instance()->restore_attachment_data( $mail_data );
+		if ( false === $attachments ) {
+			// Do not send without the attachments; the item can be retried from the queue screen.
+			self::set_status( $id, self::STALE );
 
-		$result = wp_mail( $mail_data['to'], $mail_data['subject'], $mail_data['message'], $mail_data['headers'], self::instance()->restore_attachment_data( $mail_data ) );
+			return;
+		}
+
+		self::instance()->set_skip_queue( true );
+		$result = wp_mail( $mail_data['to'], $mail_data['subject'], $mail_data['message'], $mail_data['headers'], $attachments );
 		self::instance()->set_skip_queue( false );
 		if ( $result ) {
 			self::set_status( $id, self::SENT );
+			if ( 0 === self::get_attachment_retention() ) {
+				self::purge_attachment_data( $id );
+			}
 		} else {
 			self::set_status( $id, self::STALE );
 		}
@@ -455,13 +768,15 @@ class Queue {
 	 *
 	 * @param int $mail_id The queued item ID.
 	 *
-	 * @return int
+	 * @return int|null The status, or null if the item does not exist.
 	 */
 	public static function get_status( $mail_id ) {
 		global $wpdb;
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-		return $wpdb->get_var( $wpdb->prepare( "SELECT status FROM {$wpdb->prefix}acato_email_essentials_queue WHERE id = %d", $mail_id ) );
+		$status = $wpdb->get_var( $wpdb->prepare( "SELECT status FROM {$wpdb->prefix}acato_email_essentials_queue WHERE id = %d", $mail_id ) );
+
+		return null === $status ? null : (int) $status;
 	}
 
 	/**

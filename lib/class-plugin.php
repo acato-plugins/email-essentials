@@ -1884,26 +1884,29 @@ class Plugin {
 	 */
 	public static function get_config( $raw = false ) {
 		$defaults = [
-			'smtp'                 => false,
-			'from_email'           => get_bloginfo( 'admin_email' ),
-			'from_name'            => self::get_hostname_by_blogurl(),
-			'is_html'              => true,
-			'alt_body'             => true,
-			'css_inliner'          => true,
-			'enable_smime'         => false,
-			'enable_dkim'          => false,
-			'spf_lookup_enabled'   => false,
-			'errors_to'            => get_bloginfo( 'admin_email' ),
-			'content_precode'      => false,
-			'SingleTo'             => true,
-			'do_shortcodes'        => true,
-			'enable_history'       => false,
-			'tracker_enabled'      => true,
-			'nginx_tracker'        => false,
-			'tracker_actual_image' => false,
-			'enable_queue'         => false,
-			'make_from_valid_when' => 'when_sender_invalid',
-			'make_from_valid'      => 'default',
+			'smtp'                       => false,
+			'from_email'                 => get_bloginfo( 'admin_email' ),
+			'from_name'                  => self::get_hostname_by_blogurl(),
+			'is_html'                    => true,
+			'alt_body'                   => true,
+			'css_inliner'                => true,
+			'enable_smime'               => false,
+			'enable_dkim'                => false,
+			'spf_lookup_enabled'         => false,
+			'errors_to'                  => get_bloginfo( 'admin_email' ),
+			'content_precode'            => false,
+			'SingleTo'                   => true,
+			'do_shortcodes'              => true,
+			'enable_history'             => false,
+			'tracker_enabled'            => true,
+			'nginx_tracker'              => false,
+			'tracker_actual_image'       => false,
+			'enable_queue'               => false,
+			'queue_attachment_storage'   => 'uploads',
+			'queue_attachment_path'      => '',
+			'queue_attachment_retention' => 7,
+			'make_from_valid_when'       => 'when_sender_invalid',
+			'make_from_valid'            => 'default',
 		];
 
 		$defaults = (array) apply_filters( 'acato_email_essentials_defaults', $defaults );
@@ -1996,6 +1999,10 @@ class Plugin {
 		$settings['nginx_tracker']        = array_key_exists( 'nginx_tracker', $values ) && $values['nginx_tracker'];
 		$settings['tracker_actual_image'] = array_key_exists( 'tracker_actual_image', $values ) && $values['tracker_actual_image'];
 		$settings['enable_queue']         = array_key_exists( 'enable_queue', $values ) && $values['enable_queue'];
+
+		$settings['queue_attachment_storage']   = $values['queue_attachment_storage'] ?? $settings['queue_attachment_storage'];
+		$settings['queue_attachment_path']      = $values['queue_attachment_path'] ?? $settings['queue_attachment_path'];
+		$settings['queue_attachment_retention'] = isset( $values['queue_attachment_retention'] ) ? max( 0, (int) $values['queue_attachment_retention'] ) : $settings['queue_attachment_retention'];
 
 		$settings['enable_smime']         = array_key_exists( 'enable_smime', $values ) && $values['enable_smime'] ? '1' : '0';
 		$settings['certfolder']           = array_key_exists( 'certfolder', $values ) && $values['certfolder'] ? $values['certfolder'] : '';
@@ -2172,39 +2179,42 @@ class Plugin {
 		// Define field sanitization rules.
 		$field_rules = [
 			// Booleans.
-			'smtp-enabled'         => 'boolean',
-			'is_html'              => 'boolean',
-			'css_inliner'          => 'boolean',
-			'alt_body'             => 'boolean',
-			'do_shortcodes'        => 'boolean',
-			'SingleTo'             => 'boolean',
-			'spf_lookup_enabled'   => 'boolean',
-			'enable_history'       => 'boolean',
-			'tracker_enabled'      => 'boolean',
-			'nginx_tracker'        => 'boolean',
-			'tracker_actual_image' => 'boolean',
-			'enable_queue'         => 'boolean',
-			'enable_smime'         => 'boolean',
-			'enable_dkim'          => 'boolean',
+			'smtp-enabled'               => 'boolean',
+			'is_html'                    => 'boolean',
+			'css_inliner'                => 'boolean',
+			'alt_body'                   => 'boolean',
+			'do_shortcodes'              => 'boolean',
+			'SingleTo'                   => 'boolean',
+			'spf_lookup_enabled'         => 'boolean',
+			'enable_history'             => 'boolean',
+			'tracker_enabled'            => 'boolean',
+			'nginx_tracker'              => 'boolean',
+			'tracker_actual_image'       => 'boolean',
+			'enable_queue'               => 'boolean',
+			'enable_smime'               => 'boolean',
+			'enable_dkim'                => 'boolean',
 			// Strings.
-			'from_name'            => 'text',
-			'host'                 => 'text',
-			'username'             => 'text',
-			'password'             => 'text',
-			'certfolder'           => 'path',
-			'dkimfolder'           => 'path',
+			'from_name'                  => 'text',
+			'host'                       => 'text',
+			'username'                   => 'text',
+			'password'                   => 'text',
+			'certfolder'                 => 'path',
+			'dkimfolder'                 => 'path',
+			'queue_attachment_path'      => 'path',
 			// Emails.
-			'from_email'           => 'email',
-			'errors_to'            => 'email',
+			'from_email'                 => 'email',
+			'errors_to'                  => 'email',
 			// Integers.
-			'port'                 => 'integer',
-			'timeout'              => 'integer',
+			'port'                       => 'integer',
+			'timeout'                    => 'integer',
+			'queue_attachment_retention' => 'integer',
 			// Text/HTML content.
-			'content_precode'      => 'textarea',
+			'content_precode'            => 'textarea',
 			// Select options (predefined values).
-			'secure'               => [ '', 'tls', 'ssl', 'tls-', 'ssl-' ],
-			'make_from_valid'      => [ '', 'default', 'noreply', 'custom' ],
-			'make_from_valid_when' => [ 'when_sender_invalid', 'always', 'never' ],
+			'secure'                     => [ '', 'tls', 'ssl', 'tls-', 'ssl-' ],
+			'make_from_valid'            => [ '', 'default', 'noreply', 'custom' ],
+			'make_from_valid_when'       => [ 'when_sender_invalid', 'always', 'never' ],
+			'queue_attachment_storage'   => [ 'uploads', 'temp', 'custom' ],
 		];
 
 		foreach ( $settings as $key => $value ) {
@@ -2289,8 +2299,22 @@ class Plugin {
 					if ( 'default' === ( $new_config['make_from_valid'] ?? '' ) && ! self::i_am_allowed_to_send_in_name_of( $defmail ) ) {
 						$new_config['make_from_valid'] = 'noreply';
 					}
+					$message = __( 'Settings saved.', 'email-essentials' );
+					// Only accept a custom attachment folder that passes all checks; otherwise keep the previous location.
+					if ( 'custom' === ( $new_config['queue_attachment_storage'] ?? '' ) ) {
+						$valid = Queue::validate_attachment_storage_path( $new_config['queue_attachment_path'] ?? '' );
+						if ( is_wp_error( $valid ) ) {
+							$old_config                             = self::get_config();
+							$new_config['queue_attachment_storage'] = $old_config['queue_attachment_storage'];
+							$new_config['queue_attachment_path']    = $old_config['queue_attachment_path'];
+							// translators: %s: the reason the folder was rejected.
+							$message .= ' ' . sprintf( __( 'The folder for queued attachments was not changed: %s', 'email-essentials' ), $valid->get_error_message() );
+						} else {
+							$new_config['queue_attachment_path'] = $valid;
+						}
+					}
 					self::set_config( $new_config );
-					set_transient( 'acato_email_essentials_admin_message', __( 'Settings saved.', 'email-essentials' ), 5 );
+					set_transient( 'acato_email_essentials_admin_message', $message, 5 );
 					wp_safe_redirect( remove_query_arg( 'wpes-nonce' ) );
 					exit;
 				case __( 'Send sample mail', 'email-essentials' ):

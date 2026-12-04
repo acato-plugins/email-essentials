@@ -252,7 +252,8 @@ class Queue_List_Table extends WP_List_Table {
 
 			case 'resend':
 				foreach ( $ids as $id ) {
-					if ( Queue::is_status( $id, Queue::SENT ) ) {
+					// Without the attachment data (removed after the retention period) the email cannot be resent as it was.
+					if ( Queue::is_status( $id, Queue::SENT ) && ! Queue::attachments_purged( $id ) ) {
 						self::set_status( $id, Queue::FRESH );
 					}
 				}
