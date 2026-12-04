@@ -731,7 +731,7 @@ $acato_email_essentials_dkim_identities  = [];
 							<div class="wpes-notice--error">
 								<?php
 								// translators: %s: a path.
-								print wp_kses_post( sprintf( __( 'The folder for attachments, <code>%s</code>, cannot be used. Held emails with attachments will not be sent until this is fixed.', 'email-essentials' ), esc_html( Queue::get_attachment_storage_base() . '/' . Queue::ATTACHMENT_FOLDER ) ) );
+								print wp_kses_post( sprintf( __( 'The folder for attachments, <code>%s</code>, cannot be used. Held emails with attachments will not be sent until this is fixed.', 'email-essentials' ), esc_html( Queue::get_attachment_folder_path() ) ) );
 								?>
 							</div>
 							<?php

@@ -254,10 +254,8 @@ class Queue_List_Table extends WP_List_Table {
 				$skipped = 0;
 				foreach ( $ids as $id ) {
 					// Without the attachment data (removed after the retention period) the email cannot be resent as it was.
-					if ( Queue::is_status( $id, Queue::SENT ) && Queue::attachments_purged( $id ) ) {
+					if ( Queue::is_status( $id, Queue::SENT ) && ! Queue::resend( $id ) ) {
 						++$skipped;
-					} elseif ( Queue::is_status( $id, Queue::SENT ) ) {
-						self::set_status( $id, Queue::FRESH );
 					}
 				}
 				if ( $skipped ) {
