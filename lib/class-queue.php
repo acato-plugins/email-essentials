@@ -869,9 +869,16 @@ class Queue {
 		add_filter( 'wp_mail', $restore_extra, PHP_INT_MIN );
 		add_filter( 'wp_mail_embed_args', [ self::class, 'embed_args' ] );
 
+		// Send as a logged-out user: the batch runs in the request of whoever visits the site (possibly an administrator),
+		// and shortcodes or filters must not run with that user's identity.
+		$current_user_id = get_current_user_id();
+		wp_set_current_user( 0 );
+
 		self::instance()->set_skip_queue( true );
 		$result = wp_mail( $mail_data['to'], $mail_data['subject'], $mail_data['message'], $mail_data['headers'], $attachments, $embeds );
 		self::instance()->set_skip_queue( false );
+
+		wp_set_current_user( $current_user_id );
 
 		remove_filter( 'wp_mail', $restore_extra, PHP_INT_MIN );
 		remove_filter( 'wp_mail_embed_args', [ self::class, 'embed_args' ] );
