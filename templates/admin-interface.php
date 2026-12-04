@@ -857,21 +857,34 @@ $acato_email_essentials_dkim_identities  = [];
 							<?php print wp_kses_post( __( 'This will derive text-ish body from html body as AltBody', 'email-essentials' ) ); ?>
 						</div>
 						<div class="wpes-form-item">
-							<label for="plain_text_as_html">
-								<?php print wp_kses_post( __( 'Treat plain-text emails as HTML (old behaviour)', 'email-essentials' ) ); ?>
-							</label>
-							<input
-								<?php checked( ! empty( $acato_email_essentials_config['plain_text_as_html'] ) ); ?>
-								type="checkbox"
-								name="settings[plain_text_as_html]"
-								value="1"
-								id="plain_text_as_html"/>
+							<?php print wp_kses_post( __( 'Plain-text emails', 'email-essentials' ) ); ?>
+						</div>
+						<div class="wpes-radio-list">
+							<?php
+							$acato_email_essentials_plain_text_options = [
+								'escape' => __( 'Always escape: markup in a plain-text email is shown as text', 'email-essentials' ),
+								'detect' => __( 'Detect HTML (default): an email without a content type that is a complete HTML document is used as HTML, without processing shortcodes', 'email-essentials' ),
+								'html'   => __( 'Treat as HTML, including shortcodes (old behaviour, unsafe when emails contain visitor input)', 'email-essentials' ),
+							];
+							foreach ( $acato_email_essentials_plain_text_options as $acato_email_essentials_plain_text_option => $acato_email_essentials_plain_text_label ) {
+								?>
+								<input
+									<?php checked( $acato_email_essentials_config['plain_text_handling'], $acato_email_essentials_plain_text_option ); ?>
+									type="radio" name="settings[plain_text_handling]"
+									value="<?php print esc_attr( $acato_email_essentials_plain_text_option ); ?>"
+									id="plain_text_handling_<?php print esc_attr( $acato_email_essentials_plain_text_option ); ?>"/>
+								<label for="plain_text_handling_<?php print esc_attr( $acato_email_essentials_plain_text_option ); ?>">
+									<?php print esc_html( $acato_email_essentials_plain_text_label ); ?>
+								</label>
+								<?php
+							}
+							?>
 						</div>
 						<div class="wpes-notice--warning">
 							<?php
-							print esc_html__( 'Plain-text emails are escaped when they are converted to HTML, and shortcodes in them are not processed, because they can contain input from visitors, like form submissions. An email without a content type counts as HTML only when the body is a complete HTML document (it starts and ends with an HTML tag).', 'email-essentials' ) . ' ';
+							print esc_html__( 'Plain-text emails can contain input from visitors, like form submissions. They are escaped when they are converted to HTML, and shortcodes are only processed in emails that declare HTML with their content type. An email without a content type counts as HTML only when the body is a complete HTML document (it starts and ends with an HTML tag).', 'email-essentials' ) . ' ';
 							// translators: %s: the name of a filter.
-							print wp_kses_post( sprintf( __( 'Only enable this when a plugin sends HTML as plain text and no email contains visitor input. Developers can use the filter %s for specific emails instead.', 'email-essentials' ), '<code>acato_email_essentials_plain_text_is_html</code>' ) );
+							print wp_kses_post( sprintf( __( 'Developers can use the filter %s to treat specific emails as HTML.', 'email-essentials' ), '<code>acato_email_essentials_plain_text_is_html</code>' ) );
 							?>
 						</div>
 						<div class="wpes-form-item">
