@@ -680,6 +680,84 @@ $acato_email_essentials_dkim_identities  = [];
 						print wp_kses_post( sprintf( __( 'Emails will be sent in batches of %d per minute, the trigger is a hit on the website, the admin panel or the cron (wp-cron.php).', 'email-essentials' ), Queue::get_batch_size() ) );
 						?>
 					</div>
+
+					<div class="wpes-form on-enable_queue">
+						<p class="wpes-field-description">
+							<?php
+							// translators: %d: a number of minutes.
+							print wp_kses_post( sprintf( __( 'Attachments of held emails are stored in the database. When the email is sent, they are written to a temporary folder, which is removed after %d minutes.', 'email-essentials' ), (int) ceil( Queue::ATTACHMENT_FILE_LIFETIME / MINUTE_IN_SECONDS ) ) );
+							?>
+						</p>
+						<div class="wpes-radio-list">
+							<?php
+							$acato_email_essentials_storage_options = [
+								'uploads' => __( 'Uploads folder (protected against web access with .htaccess and index.php)', 'email-essentials' ),
+								'temp'    => __( 'System temporary folder', 'email-essentials' ) . ' <code>' . esc_html( get_temp_dir() ) . '</code>',
+								'custom'  => __( 'Custom folder', 'email-essentials' ),
+							];
+							foreach ( $acato_email_essentials_storage_options as $acato_email_essentials_storage => $acato_email_essentials_storage_label ) {
+								?>
+								<input
+									<?php checked( $acato_email_essentials_config['queue_attachment_storage'], $acato_email_essentials_storage ); ?>
+									type="radio" name="settings[queue_attachment_storage]"
+									value="<?php print esc_attr( $acato_email_essentials_storage ); ?>"
+									id="queue_attachment_storage_<?php print esc_attr( $acato_email_essentials_storage ); ?>"/>
+								<label for="queue_attachment_storage_<?php print esc_attr( $acato_email_essentials_storage ); ?>">
+									<?php print wp_kses_post( $acato_email_essentials_storage_label ); ?>
+								</label>
+								<?php
+							}
+							?>
+						</div>
+
+						<div class="wpes-form-item on-regexp-test" data-field="queue_attachment_storage_custom" data-regexp="^custom$">
+							<label for="queue_attachment_path">
+								<?php print wp_kses_post( __( 'Custom folder (absolute path)', 'email-essentials' ) ); ?>
+							</label>
+							<input
+								type="text"
+								name="settings[queue_attachment_path]"
+								value="<?php print esc_attr( $acato_email_essentials_config['queue_attachment_path'] ); ?>"
+								placeholder="<?php print esc_attr( Plugin::suggested_safe_path_for( 'mail-queue' ) ); ?>"
+								id="queue_attachment_path"/>
+							<p class="description wpes-field-description">
+								<?php print wp_kses_post( __( 'The folder must exist and be writable for the web server. A folder outside the website is recommended. It is checked when saving; when it does not pass, the previous setting is kept.', 'email-essentials' ) ); ?>
+							</p>
+						</div>
+
+						<?php
+						if ( $acato_email_essentials_config['enable_queue'] && ! Queue::get_attachment_folder() ) {
+							?>
+							<div class="wpes-notice--error">
+								<?php
+								// translators: %s: a path.
+								print wp_kses_post( sprintf( __( 'The folder for attachments, <code>%s</code>, cannot be used. Held emails with attachments will not be sent until this is fixed.', 'email-essentials' ), esc_html( Queue::get_attachment_storage_base() . '/' . Queue::ATTACHMENT_FOLDER ) ) );
+								?>
+							</div>
+							<?php
+						} elseif ( $acato_email_essentials_config['enable_queue'] && Plugin::path_is_in_web_root( Queue::get_attachment_storage_base() ) ) {
+							?>
+							<div class="wpes-notice--warning">
+								<?php print wp_kses_post( __( 'The folder for attachments is inside the website. It is protected with .htaccess and index.php, but that does not work on every web server (for example nginx). A folder outside the website is recommended.', 'email-essentials' ) ); ?>
+							</div>
+							<?php
+						}
+						?>
+
+						<div class="wpes-form-item">
+							<label for="queue_attachment_retention">
+								<?php print wp_kses_post( __( 'Keep attachments of sent emails for (days)', 'email-essentials' ) ); ?>
+							</label>
+							<input
+								type="number" min="0" step="1"
+								name="settings[queue_attachment_retention]"
+								value="<?php print esc_attr( (int) $acato_email_essentials_config['queue_attachment_retention'] ); ?>"
+								id="queue_attachment_retention"/>
+							<p class="description wpes-field-description">
+								<?php print wp_kses_post( __( 'After this period the attachments of sent emails are removed from the database; resending such an email is then no longer possible. Use 0 to remove them right after sending.', 'email-essentials' ) ); ?>
+							</p>
+						</div>
+					</div>
 				</div>
 			</div>
 
