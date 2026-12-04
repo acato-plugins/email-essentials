@@ -63,8 +63,8 @@ class History {
 	 */
 	private static function init() {
 		global $wpdb;
-		$enabled = Plugin::get_config();
-		$enabled = $enabled['enable_history'];
+		$config  = Plugin::get_config();
+		$enabled = $config['enable_history'];
 
 		if ( $enabled ) {
 			$schema = "CREATE TABLE `{$wpdb->prefix}acato_email_essentials_history` (
@@ -99,7 +99,9 @@ class History {
 			add_filter( 'wp_mail', [ self::class, 'wp_mail' ], 10000000000 );
 			add_action( 'wp_mail_failed', [ self::class, 'wp_mail_failed' ], 10000000000 );
 			add_action( 'wp_mail_succeeded', [ self::class, 'wp_mail_succeeded' ], 10000000000 );
-			add_action( 'pre_handle_404', [ self::class, 'handle_tracker' ], ~PHP_INT_MAX );
+			if ( $config['tracker_enabled'] ) {
+				add_action( 'pre_handle_404', [ self::class, 'handle_tracker' ], ~PHP_INT_MAX );
+			}
 			add_action( 'shutdown', [ self::class, 'shutdown' ] );
 			add_action( 'admin_menu', [ self::class, 'admin_menu' ] );
 		} elseif ( get_option( 'acato_email_essentials_history_revision', 0 ) ) {
@@ -538,6 +540,20 @@ class History {
 	}
 
 	/**
+	 * Get the tracker token for a specific email.
+	 *
+	 * The token is a keyed hash (using the site salts) of the mail id, so tracker URLs cannot be guessed or
+	 * forged by enumerating mail ids.
+	 *
+	 * @param int $mail_id The mail id.
+	 *
+	 * @return string The token.
+	 */
+	private static function get_tracker_token( $mail_id ) {
+		return substr( wp_hash( 'email-image-' . (int) $mail_id, 'nonce' ), 0, 16 );
+	}
+
+	/**
 	 * Get the tracker filename for a specific email, or the regex pattern for matching.
 	 *
 	 * @param int|null $mail_id The mail id, or null for the regex pattern.
@@ -546,10 +562,26 @@ class History {
 	 */
 	private static function get_tracker_filename( $mail_id = null ) {
 		if ( null !== $mail_id ) {
-			return 'email-image-' . $mail_id . '.png';
+			return 'email-image-' . $mail_id . '-' . self::get_tracker_token( $mail_id ) . '.png';
 		}
 
-		return 'email-image-(\d+)\.png';
+		return 'email-image-(\d+)-([a-f0-9]{16})\.png';
+	}
+
+	/**
+	 * Validate a tracker match and return the mail id.
+	 *
+	 * @param array $matches The regex match from get_tracker_filename().
+	 *
+	 * @return int|null The mail id if the token is valid, null otherwise.
+	 */
+	private static function validate_tracker_match( $matches ) {
+		$mail_id = (int) $matches[1];
+		if ( $mail_id > 0 && hash_equals( self::get_tracker_token( $mail_id ), $matches[2] ) ) {
+			return $mail_id;
+		}
+
+		return null;
 	}
 
 	/**
@@ -579,18 +611,20 @@ class History {
 	 * @return int|null The mail id if the request is a tracker, null otherwise.
 	 */
 	private static function is_email_tracker() {
-		// Check path-based format: /email-image-123.png.
+		// Check path-based format: /email-image-123-{token}.png, optionally with a trailing slash (added by some setups).
+		// Only the path is matched, not the query string.
 		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- validated by regex below.
-		$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
-		if ( preg_match( '/\/' . self::get_tracker_filename() . '/', $request_uri, $match ) ) {
-			return (int) $match[1];
+		$request_uri  = isset( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+		$request_path = (string) wp_parse_url( $request_uri, PHP_URL_PATH );
+		if ( preg_match( '/\/' . self::get_tracker_filename() . '\/?$/', $request_path, $match ) ) {
+			return self::validate_tracker_match( $match );
 		}
 
-		// Check query-based format: ?email-image=email-image-123.png.
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- this is a tracker pixel, no form submission.
+		// Check query-based format: ?email-image=email-image-123-{token}.png.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- this is a tracker pixel, no form submission; the token is verified below.
 		$email_image = isset( $_GET['email-image'] ) ? sanitize_text_field( wp_unslash( $_GET['email-image'] ) ) : '';
 		if ( $email_image && preg_match( '/^' . self::get_tracker_filename() . '$/', $email_image, $match ) ) {
-			return (int) $match[1];
+			return self::validate_tracker_match( $match );
 		}
 
 		return null;
@@ -613,8 +647,9 @@ class History {
 	/**
 	 * Callback for action pre_handle_404: act on the calling of the tracker URL.
 	 *
-	 * For the security people; this is not a vulnerability, as the tracker URL is only included
-	 * in emails sent by the site, and the ID is just an integer that maps to an email in the log.
+	 * The tracker URL is only included in emails sent by the site, and carries a keyed token next to the
+	 * mail id, so the URL cannot be forged for other emails. Only emails with status 'sent' are marked as
+	 * opened, so failed or resent emails keep their status.
 	 *
 	 * We do not store any personal data other than what is already in the email log.
 	 * We just mark the email as opened, so we know email is actually sent and received.
@@ -629,7 +664,7 @@ class History {
 			return false;
 		}
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-		$wpdb->query( $wpdb->prepare( "UPDATE `{$wpdb->prefix}acato_email_essentials_history` SET status = %s WHERE ID = %d;", self::MAIL_OPENED, $mail_id ) );
+		$wpdb->query( $wpdb->prepare( "UPDATE `{$wpdb->prefix}acato_email_essentials_history` SET status = %d WHERE ID = %d AND status = %d LIMIT 1;", self::MAIL_OPENED, $mail_id, self::MAIL_SENT ) );
 
 		$config = Plugin::get_config();
 
