@@ -183,13 +183,17 @@ class Plugin {
 
 		$config = self::get_config();
 		add_action( 'phpmailer_init', [ self::class, 'action_phpmailer_init' ] );
+		// Remember the content type the sender asked for (after all other filters), before we change it.
+		add_filter(
+			'wp_mail_content_type',
+			function ( $content_type ) use ( $config ) {
+				self::declared_content_type( (string) $content_type );
+
+				return $config['is_html'] ? 'text/html' : $content_type;
+			},
+			PHP_INT_MAX
+		);
 		if ( $config['is_html'] ) {
-			add_filter(
-				'wp_mail_content_type',
-				function () {
-					return 'text/html';
-				}
-			);
 			add_filter(
 				'wp_mail_charset',
 				function () {
@@ -1536,6 +1540,12 @@ class Plugin {
 
 		$mailer->Body = self::preserve_weird_url_display( $mailer->Body );
 
+		// A body the sender declared as plain text can contain untrusted input (form submissions), so it is escaped
+		// and shortcodes are not processed, unless the site explicitly opts in to the old behaviour.
+		$is_plain_text  = self::is_declared_plain_text( $mailer );
+		$run_shortcodes = $config['do_shortcodes'] && ! $is_plain_text;
+		$plain_text     = $is_plain_text ? $mailer->Body : null;
+
 		if ( $config['is_html'] || $config['enable_history'] ) {
 			$check_encoding_result = false;
 			if ( 'auto' === $config['content_precode'] && function_exists( 'mb_check_encoding' ) ) {
@@ -1554,7 +1564,13 @@ class Plugin {
 				}
 			}
 
-			$mailer->Body = self::maybe_convert_to_html( $mailer->Body, $mailer->Subject, $mailer, $check_encoding_result ?: 'utf-8' );
+			$mailer->Body = self::maybe_convert_to_html( $mailer->Body, $mailer->Subject, $mailer, $check_encoding_result ?: 'utf-8', $is_plain_text );
+
+			// Before the CSS inliner, which decodes entities like &#91; (used to neutralise shortcodes in user input) back to [.
+			if ( $run_shortcodes ) {
+				$mailer->Body   = do_shortcode( $mailer->Body );
+				$run_shortcodes = false;
+			}
 
 			$css = apply_filters_ref_array( 'acato_email_essentials_css', [ '', &$mailer ] );
 
@@ -1567,7 +1583,7 @@ class Plugin {
 			$mailer->isHTML( true );
 		}
 
-		if ( $config['do_shortcodes'] ) {
+		if ( $run_shortcodes ) {
 			$mailer->Body = do_shortcode( $mailer->Body );
 		}
 
@@ -1633,12 +1649,10 @@ class Plugin {
 				false
 			);
 
-			// set the alternate body.
-			$mailer->AltBody = $body;
-
-			if ( $config['do_shortcodes'] ) {
-				$mailer->AltBody = do_shortcode( $mailer->AltBody );
-			}
+			// set the alternate body. It is derived from the body, which has already been processed for shortcodes; a
+			// second pass would execute shortcodes that were neutralised (entity-encoded) in the HTML.
+			// A body that was declared plain text is its own best alternative.
+			$mailer->AltBody = null !== $plain_text ? $plain_text : $body;
 		}
 
 		// Check if this is a debug request;.
@@ -1715,18 +1729,91 @@ class Plugin {
 	}
 
 	/**
+	 * Memory cell: the content type the sender of the current email asked for, before this plugin changed it.
+	 *
+	 * @param string|null $set The content type to remember, null to only read.
+	 *
+	 * @return string|null
+	 */
+	public static function declared_content_type( $set = null ) {
+		static $content_type;
+		if ( null !== $set ) {
+			$content_type = $set;
+		}
+
+		return $content_type;
+	}
+
+	/**
+	 * Did the sender declare the current email as plain text (and does the site not opt in to treating it as HTML)?
+	 *
+	 * @param EEMailer $mailer The mailer object.
+	 *
+	 * @return bool
+	 */
+	public static function is_declared_plain_text( $mailer ) {
+		$content_type = strtolower( trim( (string) self::declared_content_type() ) );
+		if ( 0 !== strpos( $content_type, 'text/plain' ) ) {
+			return false;
+		}
+
+		/**
+		 * Treat a plain-text email as HTML, like earlier versions did: markup in the body is used as-is and shortcodes
+		 * are processed. Only do this for emails that never contain untrusted input, like form submissions.
+		 *
+		 * @param bool     $is_html Treat the plain-text email as HTML. Default: the "plain_text_as_html" setting.
+		 * @param EEMailer $mailer  The mailer object.
+		 */
+		return ! apply_filters_ref_array( 'acato_email_essentials_plain_text_is_html', [ (bool) self::get_config()['plain_text_as_html'], &$mailer ] );
+	}
+
+	/**
+	 * Convert plain text to HTML: everything is escaped, line breaks are kept and URLs and email addresses become
+	 * links that show their own target, so a link can not be disguised.
+	 *
+	 * @param string $text Plain text.
+	 *
+	 * @return string HTML.
+	 */
+	public static function plain_text_to_html( $text ) {
+		$pattern = '#\bhttps?://[^\s<>"\'`]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b#';
+		$html    = '';
+		$offset  = 0;
+		preg_match_all( $pattern, $text, $matches, PREG_OFFSET_CAPTURE );
+		foreach ( $matches[0] as [ $link, $position ] ) {
+			// Punctuation at the end belongs to the sentence, not to the URL.
+			$link  = rtrim( $link, '.,;:!?)]}' );
+			$html .= esc_html( substr( $text, $offset, $position - $offset ) );
+			$href  = false === strpos( $link, '://' ) ? 'mailto:' . $link : $link;
+			$html .= '<a href="' . esc_url( $href ) . '">' . esc_html( $link ) . '</a>';
+
+			$offset = $position + strlen( $link );
+		}
+		$html .= esc_html( substr( $text, $offset ) );
+
+		return nl2br( $html );
+	}
+
+	/**
 	 * Convert a body to HTML, if not already HTML.
 	 *
 	 * @param string   $might_be_text The email body that might be text, might be HTML.
 	 * @param string   $subject       The subject.
 	 * @param EEMailer $mailer        The PHP_Mailer object.
 	 * @param string   $charset       A charset.
+	 * @param bool     $is_plain_text The sender declared the body as plain text; escape it instead of guessing.
 	 *
 	 * @return mixed|string
 	 */
-	public static function maybe_convert_to_html( $might_be_text, $subject, $mailer, $charset = 'utf-8' ) {
-		$html_preg      = '<(br|a|p|body|table|div|span|body|html)';
-		$should_be_html = preg_match( "/$html_preg/", $might_be_text ) ? $might_be_text : nl2br( trim( $might_be_text ) );
+	public static function maybe_convert_to_html( $might_be_text, $subject, $mailer, $charset = 'utf-8', $is_plain_text = false ) {
+		$html_preg = '<(br|a|p|body|table|div|span|body|html)';
+		if ( $is_plain_text ) {
+			// Declared plain text: everything is text, nothing is markup. URLs and email addresses become links that show
+			// their own target, so a link can not be disguised.
+			$should_be_html = self::plain_text_to_html( trim( $might_be_text ) );
+		} else {
+			$should_be_html = preg_match( "/$html_preg/", $might_be_text ) ? $might_be_text : nl2br( trim( $might_be_text ) );
+		}
 
 		// should have some basic HTML now, otherwise, add a P.
 		if ( ! preg_match( "/$html_preg/", $should_be_html ) ) {
@@ -1788,7 +1875,7 @@ class Plugin {
 		if ( self::get_config()['is_html'] ) {
 			$css = apply_filters_ref_array( 'acato_email_essentials_css', [ '', &$mailer ] );
 
-			$head           = '<title>' . $subject . '</title><style type="text/css">' . $css . '</style>';
+			$head           = '<title>' . esc_html( $subject ) . '</title><style type="text/css">' . $css . '</style>';
 			$head           = apply_filters_ref_array( 'acato_email_essentials_head', [ $head, &$mailer ] );
 			$should_be_html = apply_filters_ref_array( 'acato_email_essentials_body', [ $should_be_html, &$mailer ] );
 			$should_be_html = htmlspecialchars_decode( htmlentities( $should_be_html ) );
@@ -1897,6 +1984,7 @@ class Plugin {
 			'content_precode'      => false,
 			'SingleTo'             => true,
 			'do_shortcodes'        => true,
+			'plain_text_as_html'   => false,
 			'enable_history'       => false,
 			'tracker_enabled'      => true,
 			'nginx_tracker'        => false,
@@ -1989,6 +2077,7 @@ class Plugin {
 		$settings['content_precode']      = array_key_exists( 'content_precode', $values ) && $values['content_precode'] ? $values['content_precode'] : false;
 		$settings['alt_body']             = array_key_exists( 'alt_body', $values ) && $values['alt_body'];
 		$settings['do_shortcodes']        = array_key_exists( 'do_shortcodes', $values ) && $values['do_shortcodes'];
+		$settings['plain_text_as_html']   = array_key_exists( 'plain_text_as_html', $values ) && $values['plain_text_as_html'];
 		$settings['SingleTo']             = array_key_exists( 'SingleTo', $values ) && $values['SingleTo'];
 		$settings['spf_lookup_enabled']   = array_key_exists( 'spf_lookup_enabled', $values ) && $values['spf_lookup_enabled'];
 		$settings['enable_history']       = array_key_exists( 'enable_history', $values ) && $values['enable_history'];
@@ -2177,6 +2266,7 @@ class Plugin {
 			'css_inliner'          => 'boolean',
 			'alt_body'             => 'boolean',
 			'do_shortcodes'        => 'boolean',
+			'plain_text_as_html'   => 'boolean',
 			'SingleTo'             => 'boolean',
 			'spf_lookup_enabled'   => 'boolean',
 			'enable_history'       => 'boolean',
