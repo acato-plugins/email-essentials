@@ -605,8 +605,9 @@ class History {
 	/**
 	 * Check if the current request is an email tracker request.
 	 *
-	 * Checks both path-based and query-based URL formats so existing tracked emails
-	 * continue to work regardless of the current setting.
+	 * Checks both path-based and query-based URL formats, so emails keep being tracked after the nginx_tracker
+	 * setting changes. Both formats require the token; tracker URLs without one (in emails sent by versions
+	 * before the token was added) are no longer recognised.
 	 *
 	 * @return int|null The mail id if the request is a tracker, null otherwise.
 	 */
