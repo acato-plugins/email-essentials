@@ -55,7 +55,8 @@ class Queue {
 	public function __construct() {
 		global $wpdb;
 
-		$schema = "CREATE TABLE IF NOT EXISTS {$wpdb->prefix}acato_email_essentials_queue (
+		// No "IF NOT EXISTS": dbDelta() needs a plain CREATE TABLE to add new columns to an existing table.
+		$schema = "CREATE TABLE {$wpdb->prefix}acato_email_essentials_queue (
   `id` int(11) unsigned NOT NULL AUTO_INCREMENT,
   `dt` datetime NOT NULL,
   `ip` varchar(256) NOT NULL DEFAULT '',
@@ -64,6 +65,8 @@ class Queue {
   `message` mediumtext NOT NULL,
   `headers` mediumtext NOT NULL,
   `attachments` longtext NOT NULL,
+  `embeds` longtext NOT NULL,
+  `extra` longtext NOT NULL,
   `status` INT(2) NOT NULL,
   PRIMARY KEY (`id`),
   KEY `dt` (`dt`),
@@ -148,8 +151,16 @@ class Queue {
 		}
 
 		if ( ! $skip_queue ) {
-			$queue_item                = $mail_data;
-			$queue_item['attachments'] = self::instance()->get_attachment_data( $queue_item );
+			// Store the known fields in their own columns, and everything else (fields added to wp_mail in the future)
+			// in the 'extra' column, so an unknown field never breaks queueing.
+			$columns    = [ 'to', 'subject', 'message', 'headers', 'attachments', 'embeds' ];
+			$queue_item = [];
+			foreach ( $columns as $column ) {
+				$queue_item[ $column ] = $mail_data[ $column ] ?? '';
+			}
+			$queue_item['attachments'] = self::instance()->get_attachment_data( $mail_data );
+			$queue_item['embeds']      = self::instance()->get_embed_data( $mail_data );
+			$queue_item['extra']       = array_diff_key( $mail_data, array_flip( $columns ) );
 
 			$queue_item = array_map( 'serialize', $queue_item );
 
@@ -163,19 +174,13 @@ class Queue {
 			);
 
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-			$wpdb->insert(
-				"{$wpdb->prefix}acato_email_essentials_queue",
-				$queue_item,
-				[
-					'%s',
-					'%s',
-					'%s',
-					'%s',
-					'%s',
-					'%s',
-					'%s',
-				]
-			);
+			$queued = $wpdb->insert( "{$wpdb->prefix}acato_email_essentials_queue", $queue_item, '%s' );
+			if ( ! $queued ) {
+				// Never lose an email: when it cannot be queued, send it right away.
+				Plugin::log_message( 'Queue: could not queue email, sending it directly. ' . $wpdb->last_error );
+
+				return $mail_data;
+			}
 
 			// do not send mail, but to prevent errors, keep the array in same.
 			add_action( 'phpmailer_init', [ self::class, 'stop_mail' ], PHP_INT_MIN );
@@ -365,22 +370,123 @@ class Queue {
 	/**
 	 * Restore attachment data for sending with wp_mail.
 	 *
-	 * Every mail gets its own temporary folder. Since WordPress 6.2 the files are written without their original name
-	 * and extension (so nothing executable ends up on disk) and the original name is passed to wp_mail as key.
-	 * The folders are removed by cleanup_attachment_files() after ATTACHMENT_FILE_LIFETIME seconds.
+	 * Since WordPress 6.2 the files are written without their original name (and only with a known, safe extension,
+	 * so nothing executable ends up on disk) and the original name is passed to wp_mail as key.
 	 *
 	 * @param array $mail_data A wp_mail data array.
 	 *
 	 * @return array|false The attachments for wp_mail, or false if the files could not be written.
 	 */
 	public function restore_attachment_data( $mail_data ) {
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_chmod
-		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
 		global $wp_version;
 		// Unserialize returns false for corrupted data, purged data is null.
 		$attachments = is_array( $mail_data['attachments'] ) ? $mail_data['attachments'] : [];
-		if ( ! $attachments ) {
+		$named       = version_compare( $wp_version, '6.2', '>=' );
+		$files       = $this->write_temp_files( $attachments, ! $named );
+		if ( false === $files || $named ) {
+			return $files;
+		}
+
+		return array_values( $files );
+	}
+
+	/**
+	 * Get database-ready embeds (WordPress 6.9+).
+	 *
+	 * @param array $mail_data A wp_mail data array.
+	 *
+	 * @return array Content-ID => [ 'name' => file name, 'data' => base64 encoded contents ].
+	 */
+	public function get_embed_data( $mail_data ) {
+		$embeds = $mail_data['embeds'] ?? [];
+		if ( ! $embeds ) {
+			return [];
+		}
+		if ( ! is_array( $embeds ) ) {
+			$embeds = explode( "\n", str_replace( "\r\n", "\n", $embeds ) );
+		}
+		$data = [];
+		// @phpcs:disable WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
+		// @phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		foreach ( $embeds as $cid => $path ) {
+			$data[ $cid ] = [
+				'name' => basename( $path ),
+				'data' => base64_encode( (string) file_get_contents( $path ) ),
+			];
+		}
+		// @phpcs:enable WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
+		// @phpcs:enable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+
+		return $data;
+	}
+
+	/**
+	 * Restore embed data for sending with wp_mail.
+	 *
+	 * The files are written without their original name; the name is restored through the wp_mail_embed_args filter,
+	 * see embed_args().
+	 *
+	 * @param array $mail_data A wp_mail data array.
+	 *
+	 * @return array|false The embeds for wp_mail (Content-ID => path), or false if the files could not be written.
+	 */
+	public function restore_embed_data( $mail_data ) {
+		$embeds = is_array( $mail_data['embeds'] ?? null ) ? $mail_data['embeds'] : [];
+		$files  = $this->write_temp_files( wp_list_pluck( $embeds, 'data' ), false, wp_list_pluck( $embeds, 'name' ) );
+		if ( false === $files ) {
+			return false;
+		}
+		foreach ( $files as $cid => $path ) {
+			self::$embed_names[ $path ] = sanitize_file_name( (string) ( $embeds[ $cid ]['name'] ?? '' ) );
+		}
+
+		return $files;
+	}
+
+	/**
+	 * Original file names of restored embeds, by temporary path.
+	 *
+	 * @var string[]
+	 */
+	private static $embed_names = [];
+
+	/**
+	 * Callback for filter wp_mail_embed_args: restore the original file name and MIME type of a queued embed.
+	 *
+	 * @param array $args The arguments for PHPMailer::addEmbeddedImage().
+	 *
+	 * @return array
+	 */
+	public static function embed_args( $args ) {
+		$name = self::$embed_names[ $args['path'] ?? '' ] ?? '';
+		if ( $name ) {
+			$args['name'] = $name;
+			if ( ! $args['type'] ) {
+				$args['type'] = wp_check_filetype( $name )['type'] ?: '';
+			}
+		}
+
+		return $args;
+	}
+
+	/**
+	 * Write base64 encoded file contents to a new temporary folder.
+	 *
+	 * Every mail gets its own folder; they are removed by cleanup_attachment_files() after ATTACHMENT_FILE_LIFETIME
+	 * seconds.
+	 *
+	 * @param array      $contents   Key => base64 encoded contents.
+	 * @param bool       $keep_names Use the (sanitized) keys as file names, for WordPress versions that take the attachment
+	 *                               name from the file.
+	 * @param array|null $names Key => original file name, for the extension; null when the keys are the file names.
+	 *
+	 * @return array|false Key => path, or false if the files could not be written.
+	 */
+	private function write_temp_files( $contents, $keep_names = false, $names = null ) {
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_chmod
+		// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		if ( ! $contents ) {
 			return [];
 		}
 
@@ -395,24 +501,27 @@ class Queue {
 		// Intentionally world-writable, so the files can be maintained over SSH on hosting where the web server runs as a different user.
 		chmod( $tmp, 0777 );
 
-		$named    = version_compare( $wp_version, '6.2', '>=' );
-		$restored = [];
-		$index    = 0;
-		foreach ( $attachments as $filename => $data ) {
-			$filename = sanitize_file_name( (string) $filename );
-			$file     = $tmp . '/' . ( $named ? 'attachment-' . ( ++$index ) : $filename );
+		$files = [];
+		$index = 0;
+		foreach ( $contents as $key => $data ) {
+			if ( $keep_names ) {
+				$key  = sanitize_file_name( (string) $key );
+				$file = $tmp . '/' . $key;
+			} else {
+				// Keep the extension only when WordPress knows it as an allowed type (never .php and the like), so the
+				// MIME type, which PHPMailer derives from the file on disk, stays correct.
+				$name = null === $names ? (string) $key : (string) ( $names[ $key ] ?? '' );
+				$ext  = wp_check_filetype( $name )['ext'];
+				$file = $tmp . '/file-' . ( ++$index ) . ( $ext ? '.' . $ext : '' );
+			}
 			// @phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode
-			if ( false === file_put_contents( $file, base64_decode( $data ) ) ) {
+			if ( false === file_put_contents( $file, base64_decode( (string) $data ) ) ) {
 				return false;
 			}
-			if ( $named ) {
-				$restored[ $filename ] = $file;
-			} else {
-				$restored[] = $file;
-			}
+			$files[ $key ] = $file;
 		}
 
-		return $restored;
+		return $files;
 		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir
 		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_chmod
 		// phpcs:enable WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
@@ -730,7 +839,7 @@ class Queue {
 	public static function send_now( $id ) {
 		global $wpdb;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-		$mail_data = $wpdb->get_row( $wpdb->prepare( "SELECT `to`, `subject`, `message`, `headers`, `attachments` FROM {$wpdb->prefix}acato_email_essentials_queue WHERE id = %d", $id ), ARRAY_A );
+		$mail_data = $wpdb->get_row( $wpdb->prepare( "SELECT `to`, `subject`, `message`, `headers`, `attachments`, `embeds`, `extra` FROM {$wpdb->prefix}acato_email_essentials_queue WHERE id = %d", $id ), ARRAY_A );
 		// The item may have been removed in the meantime, for example by a parallel queue run.
 		if ( ! is_array( $mail_data ) ) {
 			return;
@@ -741,18 +850,32 @@ class Queue {
 		if ( 1 !== $claimed ) {
 			return;
 		}
-		$mail_data   = array_map( 'unserialize', $mail_data );
+		// Items queued before the embeds and extra columns existed have empty values there.
+		$mail_data   = array_map( 'maybe_unserialize', $mail_data );
 		$attachments = self::instance()->restore_attachment_data( $mail_data );
-		if ( false === $attachments ) {
+		$embeds      = self::instance()->restore_embed_data( $mail_data );
+		if ( false === $attachments || false === $embeds ) {
 			// Do not send without the attachments; the item can be retried from the queue screen.
 			self::set_status( $id, self::STALE );
 
 			return;
 		}
 
+		// Restore fields that have no column of their own.
+		$extra         = is_array( $mail_data['extra'] ) ? $mail_data['extra'] : [];
+		$restore_extra = static function ( $atts ) use ( $extra ) {
+			return $atts + $extra;
+		};
+		add_filter( 'wp_mail', $restore_extra, PHP_INT_MIN );
+		add_filter( 'wp_mail_embed_args', [ self::class, 'embed_args' ] );
+
 		self::instance()->set_skip_queue( true );
-		$result = wp_mail( $mail_data['to'], $mail_data['subject'], $mail_data['message'], $mail_data['headers'], $attachments );
+		$result = wp_mail( $mail_data['to'], $mail_data['subject'], $mail_data['message'], $mail_data['headers'], $attachments, $embeds );
 		self::instance()->set_skip_queue( false );
+
+		remove_filter( 'wp_mail', $restore_extra, PHP_INT_MIN );
+		remove_filter( 'wp_mail_embed_args', [ self::class, 'embed_args' ] );
+		self::$embed_names = [];
 		if ( $result ) {
 			self::set_status( $id, self::SENT );
 			if ( 0 === self::get_attachment_retention() ) {
