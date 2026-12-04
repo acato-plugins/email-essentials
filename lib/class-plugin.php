@@ -2353,7 +2353,7 @@ class Plugin {
 			'password'                   => 'text',
 			'certfolder'                 => 'path',
 			'dkimfolder'                 => 'path',
-			'queue_attachment_path'      => 'path',
+			'queue_attachment_path'      => 'absolute_path',
 			// Emails.
 			'from_email'                 => 'email',
 			'errors_to'                  => 'email',
@@ -2400,6 +2400,11 @@ class Plugin {
 
 				case 'integer':
 					$sanitized[ $key ] = (int) $value;
+					break;
+
+				case 'absolute_path':
+					// Only remove control characters; Queue::validate_attachment_storage_path() checks the folder itself.
+					$sanitized[ $key ] = trim( (string) preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $value ) );
 					break;
 
 				case 'path':
