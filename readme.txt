@@ -6,7 +6,7 @@ More Tags: debugging, history, html, css, outgoing
 Requires at least: 5.6
 Tested up to: 7.1.5
 Requires PHP: 7.4
-Stable tag: 6.1.1
+Stable tag: 6.2.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -385,6 +385,19 @@ You DO NOT HAVE TO USE these scripts, you can generate DKIM keys with any tool y
 
 == Changelog ==
 
+= 6.2.0 =
+* Security: the open-tracker image URL now carries a token (`email-image-<id>-<token>.png`). Forged URLs get a 404, and only sent mails are marked as opened. Tracker URLs in mails sent before this release no longer register opens.
+* Security: queued attachments are stored in the database instead of being kept as files. Temporary files are written per mail in a random folder, with neutral file names, and removed after 5 minutes. The cleanup never follows symbolic links and skips folders not owned by the PHP user.
+* Security: plain-text mails are escaped when they are converted to HTML, and shortcodes only run in mails that are declared as HTML. The subject is escaped in the HTML `<title>`.
+* New setting: plain-text handling. "Escape" always treats plain text as text; "Detect" (default) uses a mail without a Content-Type header as HTML when its body is an HTML document; "HTML" is the old behaviour. The new filter `acato_email_essentials_plain_text_is_html` does the same per mail.
+* New settings: storage location of temporary queue attachment files (uploads, system temp or a custom path) and how long attachment data is kept in the database after sending (default 7 days).
+* Queue: mails are claimed atomically, so a batch or a resend never sends a mail twice. Queued mail is sent as a logged-out user. "Resend" skips mails whose attachments were purged and says so.
+* Queue: WP 6.9 embeds and other `wp_mail` fields are queued too. The queue table gets the columns `embeds`, `extra` and `sent`, and `subject` becomes `text`.
+* Queue: when a mail cannot be queued, it is sent directly, except for a throttled sender: then it is stopped and logged. Unreadable attachments are left out and logged.
+* The plain-text alternative body of HTML mails is the original plain text.
+* Bugfix: PHP 8 fatal error in the legacy `WP_Email_Essentials\*` classes.
+* [internal] `Queue::get_status()` returns an int.
+
 = 6.1.1 =
 * No functional changes, just code-hardening to prevent crashes on unexpected data.
 
@@ -488,6 +501,9 @@ You DO NOT HAVE TO USE these scripts, you can generate DKIM keys with any tool y
 * Added filter to disable GravityForms HTML envelope.
 
 == Upgrade Notice ==
+
+= 6.2.0 =
+Security release. Open-tracker links in mails sent before this update stop registering opens. Markup in plain-text mails is now shown as text; see the new "plain-text handling" setting.
 
 = 6.0.0 =
 First public FOSS release. Please test before updating live sites.

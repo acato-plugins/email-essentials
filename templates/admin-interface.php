@@ -680,6 +680,84 @@ $acato_email_essentials_dkim_identities  = [];
 						print wp_kses_post( sprintf( __( 'Emails will be sent in batches of %d per minute, the trigger is a hit on the website, the admin panel or the cron (wp-cron.php).', 'email-essentials' ), Queue::get_batch_size() ) );
 						?>
 					</div>
+
+					<div class="wpes-form on-enable_queue">
+						<p class="wpes-field-description">
+							<?php
+							// translators: %d: a number of minutes.
+							print wp_kses_post( sprintf( __( 'Attachments of held emails are stored in the database. When the email is sent, they are written to a temporary folder, which is removed after %d minutes.', 'email-essentials' ), (int) ceil( Queue::ATTACHMENT_FILE_LIFETIME / MINUTE_IN_SECONDS ) ) );
+							?>
+						</p>
+						<div class="wpes-radio-list">
+							<?php
+							$acato_email_essentials_storage_options = [
+								'uploads' => __( 'Uploads folder (protected against web access with .htaccess and index.php)', 'email-essentials' ),
+								'temp'    => __( 'System temporary folder', 'email-essentials' ) . ' <code>' . esc_html( get_temp_dir() ) . '</code>',
+								'custom'  => __( 'Custom folder', 'email-essentials' ),
+							];
+							foreach ( $acato_email_essentials_storage_options as $acato_email_essentials_storage => $acato_email_essentials_storage_label ) {
+								?>
+								<input
+									<?php checked( $acato_email_essentials_config['queue_attachment_storage'], $acato_email_essentials_storage ); ?>
+									type="radio" name="settings[queue_attachment_storage]"
+									value="<?php print esc_attr( $acato_email_essentials_storage ); ?>"
+									id="queue_attachment_storage_<?php print esc_attr( $acato_email_essentials_storage ); ?>"/>
+								<label for="queue_attachment_storage_<?php print esc_attr( $acato_email_essentials_storage ); ?>">
+									<?php print wp_kses_post( $acato_email_essentials_storage_label ); ?>
+								</label>
+								<?php
+							}
+							?>
+						</div>
+
+						<div class="wpes-form-item on-regexp-test" data-field="queue_attachment_storage_custom" data-regexp="^custom$">
+							<label for="queue_attachment_path">
+								<?php print wp_kses_post( __( 'Custom folder (absolute path)', 'email-essentials' ) ); ?>
+							</label>
+							<input
+								type="text"
+								name="settings[queue_attachment_path]"
+								value="<?php print esc_attr( $acato_email_essentials_config['queue_attachment_path'] ); ?>"
+								placeholder="<?php print esc_attr( Plugin::suggested_safe_path_for( 'mail-queue' ) ); ?>"
+								id="queue_attachment_path"/>
+							<p class="description wpes-field-description">
+								<?php print wp_kses_post( __( 'The folder must exist and be writable for the web server. A folder outside the website is recommended. It is checked when saving; when it does not pass, the previous setting is kept.', 'email-essentials' ) ); ?>
+							</p>
+						</div>
+
+						<?php
+						if ( $acato_email_essentials_config['enable_queue'] && ! Queue::get_attachment_folder() ) {
+							?>
+							<div class="wpes-notice--error">
+								<?php
+								// translators: %s: a path.
+								print wp_kses_post( sprintf( __( 'The folder for attachments, <code>%s</code>, cannot be used. Held emails with attachments will not be sent until this is fixed.', 'email-essentials' ), esc_html( Queue::get_attachment_folder_path() ) ) );
+								?>
+							</div>
+							<?php
+						} elseif ( $acato_email_essentials_config['enable_queue'] && Plugin::path_is_in_web_root( Queue::get_attachment_storage_base() ) ) {
+							?>
+							<div class="wpes-notice--warning">
+								<?php print wp_kses_post( __( 'The folder for attachments is inside the website. It is protected with .htaccess and index.php, but that does not work on every web server (for example nginx). A folder outside the website is recommended.', 'email-essentials' ) ); ?>
+							</div>
+							<?php
+						}
+						?>
+
+						<div class="wpes-form-item">
+							<label for="queue_attachment_retention">
+								<?php print wp_kses_post( __( 'Keep attachments of sent emails for (days)', 'email-essentials' ) ); ?>
+							</label>
+							<input
+								type="number" min="0" step="1"
+								name="settings[queue_attachment_retention]"
+								value="<?php print esc_attr( (int) $acato_email_essentials_config['queue_attachment_retention'] ); ?>"
+								id="queue_attachment_retention"/>
+							<p class="description wpes-field-description">
+								<?php print wp_kses_post( __( 'After this period the attachments of sent emails are removed from the database; resending such an email is then no longer possible. Use 0 to remove them right after sending.', 'email-essentials' ) ); ?>
+							</p>
+						</div>
+					</div>
 				</div>
 			</div>
 
@@ -777,6 +855,37 @@ $acato_email_essentials_dkim_identities  = [];
 						</div>
 						<div class="wpes-notice--info">
 							<?php print wp_kses_post( __( 'This will derive text-ish body from html body as AltBody', 'email-essentials' ) ); ?>
+						</div>
+						<div class="wpes-form-item">
+							<?php print wp_kses_post( __( 'Plain-text emails', 'email-essentials' ) ); ?>
+						</div>
+						<div class="wpes-radio-list">
+							<?php
+							$acato_email_essentials_plain_text_options = [
+								'escape' => __( 'Always escape: markup in a plain-text email is shown as text', 'email-essentials' ),
+								'detect' => __( 'Detect HTML (default): an email without a content type that is a complete HTML document is used as HTML, without processing shortcodes', 'email-essentials' ),
+								'html'   => __( 'Treat as HTML, including shortcodes (old behaviour, unsafe when emails contain visitor input)', 'email-essentials' ),
+							];
+							foreach ( $acato_email_essentials_plain_text_options as $acato_email_essentials_plain_text_option => $acato_email_essentials_plain_text_label ) {
+								?>
+								<input
+									<?php checked( $acato_email_essentials_config['plain_text_handling'], $acato_email_essentials_plain_text_option ); ?>
+									type="radio" name="settings[plain_text_handling]"
+									value="<?php print esc_attr( $acato_email_essentials_plain_text_option ); ?>"
+									id="plain_text_handling_<?php print esc_attr( $acato_email_essentials_plain_text_option ); ?>"/>
+								<label for="plain_text_handling_<?php print esc_attr( $acato_email_essentials_plain_text_option ); ?>">
+									<?php print esc_html( $acato_email_essentials_plain_text_label ); ?>
+								</label>
+								<?php
+							}
+							?>
+						</div>
+						<div class="wpes-notice--warning">
+							<?php
+							print esc_html__( 'Plain-text emails can contain input from visitors, like form submissions. They are escaped when they are converted to HTML, and shortcodes are only processed in emails that declare HTML with their content type. An email without a content type counts as HTML only when the body is a complete HTML document (it starts and ends with an HTML tag).', 'email-essentials' ) . ' ';
+							// translators: %s: the name of a filter.
+							print wp_kses_post( sprintf( __( 'Developers can use the filter %s to treat specific emails as HTML.', 'email-essentials' ), '<code>acato_email_essentials_plain_text_is_html</code>' ) );
+							?>
 						</div>
 						<div class="wpes-form-item">
 							<label for="do_shortcodes">
