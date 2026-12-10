@@ -6,7 +6,7 @@ More Tags: debugging, history, html, css, outgoing
 Requires at least: 5.6
 Tested up to: 7.1.5
 Requires PHP: 7.4
-Stable tag: 6.2.0
+Stable tag: 6.2.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -384,6 +384,12 @@ Tools are provided as-is, without support. Use at your own risk. Read the script
 You DO NOT HAVE TO USE these scripts, you can generate DKIM keys with any tool you like.
 
 == Changelog ==
+
+= 6.2.1 =
+* Bugfix: "Undefined array key" warnings during SPF and DNS checks for domains that use a CNAME. DNS answers from Cloudflare DoH now only contain the requested record type, like PHP's own `dns_get_record()`.
+* Bugfix: MX records from Cloudflare DoH now have `pri` and `target`, so `a:`, `aaaa:` and `mx:` mechanisms in SPF records are expanded correctly.
+* Bugfix: the SPF `mx` mechanism now checks the IP addresses of the MX hosts instead of those of the domain itself.
+* Bugfix: the SMTP host check in the sender validation now resolves the host name to a single IP address.
 
 = 6.2.0 =
 * Security: the open-tracker image URL now carries a token (`email-image-<id>-<token>.png`). Forged URLs get a 404, and only sent mails are marked as opened. Tracker URLs in mails sent before this release no longer register opens.

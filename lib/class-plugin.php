@@ -729,7 +729,7 @@ class Plugin {
 		if ( ! isset( $lookup[ $sending_domain ] ) ) {
 			$dns = self::dns_get_record( $sending_domain, DNS_TXT );
 			foreach ( $dns as $record ) {
-				if ( false !== strpos( $record['txt'], 'v=spf1' ) ) {
+				if ( false !== strpos( $record['txt'] ?? '', 'v=spf1' ) ) {
 					$lookup[ $sending_domain ] = $record['txt'];
 					break;
 				}
@@ -1053,7 +1053,9 @@ class Plugin {
 					if ( preg_match( '/^[+?~-]?(a|aaaa|mx):([^\/]+)/', $section, $mx_match ) ) {
 						// here we only expand the record, the actual check is done later .
 						foreach ( self::dns_get_record( $mx_match[2], DNS_MX ) as $item ) {
-							$sections[] = 'a/' . $item['target'];
+							if ( ! empty( $item['target'] ) ) {
+								$sections[] = 'a/' . $item['target'];
+							}
 						}
 					}
 
@@ -1075,23 +1077,19 @@ class Plugin {
 						$mx = self::dns_get_record( $domain, DNS_MX );
 						foreach ( $mx as $mx_record ) {
 							$target = $mx_record['target'] ?? '';
+							if ( ! $target ) {
+								continue;
+							}
+							// The mx mechanism matches the A/AAAA records of the MX hosts, not of the domain itself.
 							if ( IP::is_4( $ip ) ) {
-								try {
-									$new_target = self::dns_get_record( $domain, DNS_A, true );
-								} catch ( Exception $e ) {
-									$new_target = $target;
-								}
-								if ( IP::a_4_is_4( $ip, $new_target ) ) {
+								$m_ip = self::dns_get_record( $target, DNS_A, true );
+								if ( $m_ip && IP::a_4_is_4( $m_ip, $ip ) ) {
 									return $section;
 								}
 							}
 							if ( IP::is_6( $ip ) ) {
-								try {
-									$new_target = self::dns_get_record( $domain, DNS_AAAA, true );
-								} catch ( Exception $e ) {
-									$new_target = $target;
-								}
-								if ( IP::a_6_is_6( $ip, $new_target ) ) {
+								$m_ip = self::dns_get_record( $target, DNS_AAAA, true );
+								if ( $m_ip && IP::a_6_is_6( $m_ip, $ip ) ) {
 									return $section;
 								}
 							}
@@ -1258,7 +1256,7 @@ class Plugin {
 		if ( ( $filter & DNS_AAAA ) === DNS_AAAA ) {
 			$ipv6 = self::dns_get_record( $lookup, DNS_AAAA );
 			foreach ( $ipv6 as $record ) {
-				if ( filter_var( $record['ipv6'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+				if ( filter_var( $record['ipv6'] ?? '', FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
 					self::ip_trace_step( $record['ipv6'] );
 
 					if ( $all ) {
@@ -1272,7 +1270,7 @@ class Plugin {
 		if ( ( $filter & DNS_A ) === DNS_A ) {
 			$ipv4 = self::dns_get_record( $lookup, DNS_A );
 			foreach ( $ipv4 as $record ) {
-				if ( filter_var( $record['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
+				if ( filter_var( $record['ip'] ?? '', FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
 					self::ip_trace_step( $record['ip'] );
 
 					if ( $all ) {
@@ -1428,10 +1426,14 @@ class Plugin {
 			if ( ! is_array( $entry ) ) {
 				continue;
 			}
-			$entry                 = array_change_key_case( $entry, CASE_LOWER );
-			$return_type           = $entry['type'] ?? 0;
-			$request_type          = $php_to_cf_type[ $type ] ?? 'UNKNOWN';
-			$return_type           = $cf_numeric_types[ $return_type ] ?? $request_type;
+			$entry        = array_change_key_case( $entry, CASE_LOWER );
+			$return_type  = $entry['type'] ?? 0;
+			$request_type = $php_to_cf_type[ $type ] ?? 'UNKNOWN';
+			$return_type  = $cf_numeric_types[ $return_type ] ?? $request_type;
+			// Cloudflare includes the CNAME chain in the answer; native dns_get_record() only returns the requested type.
+			if ( $return_type !== $request_type ) {
+				continue;
+			}
 			$entry['type']         = $return_type;
 			$entry['ttl']          = $entry['ttl'] ?? 0; // Keys were lower-cased above, Cloudflare's 'TTL' is now 'ttl'.
 			$entry['class']        = $entry['class'] ?? 'IN';
@@ -1439,10 +1441,16 @@ class Plugin {
 			$ip                    = $entry['data'] ?? '';
 			$return_type           = strtolower( $return_type );
 			$entry[ $return_type ] = trim( $entry['data'] ?? '' );
-			$quote                 = substr( $entry['data'], 0, 1 );
+			$quote                 = substr( $entry['data'] ?? '', 0, 1 );
 			if ( '"' === $quote ) {
 				$entry[ $return_type ] = str_replace( "$quote $quote", '', $entry[ $return_type ] );
 				$entry[ $return_type ] = trim( $entry[ $return_type ], $quote );
+			}
+			if ( 'mx' === $return_type ) {
+				// Cloudflare returns MX data as "10 mail.example.com."; native dns_get_record() returns pri and target.
+				[ $pri, $target ] = array_pad( preg_split( '/\s+/', $entry['mx'], 2 ), 2, '' );
+				$entry['pri']     = (int) $pri;
+				$entry['target']  = rtrim( $target, '.' );
 			}
 			if ( IP::is_6( $ip ) ) {
 				$entry['ipv6'] = $ip;
@@ -3877,7 +3885,8 @@ Item 2
 		}
 
 		// this is not localhost, but if it resolves, we can return a "maybe".
-		$ip = self::dns_get_record( $wpes_smtp_host, DNS_A | DNS_AAAA, true );
+		// Single output only works for one record type at a time; DNS_A | DNS_AAAA would return the full array.
+		$ip = self::dns_get_record( $wpes_smtp_host, DNS_A, true ) ?: self::dns_get_record( $wpes_smtp_host, DNS_AAAA, true );
 		if ( $ip && filter_var( $ip, FILTER_VALIDATE_IP ) ) {
 			// this is not localhost, but it resolves to a valid IP address.
 			// The SPF check should also use that IP address for validation.
