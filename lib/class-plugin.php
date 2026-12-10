@@ -1045,7 +1045,7 @@ class Plugin {
 		}
 
 		foreach ( $dns as $record ) {
-			$record['txt'] = strtolower( $record['txt'] );
+			$record['txt'] = strtolower( $record['txt'] ?? '' );
 			if ( false !== strpos( $record['txt'], 'v=spf1' ) ) {
 				$sections = explode( ' ', $record['txt'] );
 				foreach ( $sections as $section ) {
